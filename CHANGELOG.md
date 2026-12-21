@@ -4,6 +4,8 @@ All notable changes to the provider are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-21
+
 ### Fixed
 
 - `declaration` no longer fails `tofu validate` and the first plan: with the provider not configured yet — a configure deferred over unknown arguments — the split by node kinds waits for the catalog the configured provider will have, instead of refusing. Found in 0.1.1.

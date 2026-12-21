@@ -170,6 +170,25 @@ resource "vyos_config_tree" "api" {
 
 `secrets_wo` needs OpenTofu 1.11 or later, or Terraform 1.11 or later.
 
+### One map for everything
+
+For a configuration a renderer produces, `declaration` holds what `values`, `lists` and `flags` split by the kind of the node. The key is a path relative to `path`; the catalog of the router's version says what the node is, and the value follows:
+
+```terraform
+resource "vyos_config_tree" "system" {
+  path = "system"
+
+  declaration = {
+    "host-name"     = "edge-01"
+    "name-server"   = jsonencode(["192.0.2.53", "8.8.8.8"])
+    "syslog"        = ""
+    "syslog remote" = jsonencode(["192.0.2.99"])
+  }
+}
+```
+
+A leaf takes the value; a multi or a tag node takes a JSON array made with `jsonencode` — the multi's values, or the tag node's node names; an empty string declares the node as a flag, which is also the one way to declare a node that only has to exist: an empty value in `values` or `secrets` is refused. The catalog must know the node, and no other argument may declare it. The arrays are read as sets: their order means nothing, and the state keeps them sorted.
+
 ### The API's own keys
 
 A resource that owns the keys of the API works like any other, with two limits, measured on a router:
@@ -180,6 +199,19 @@ A resource that owns the keys of the API works like any other, with two limits, 
 ### Values the router refuses
 
 A value with a double or single quote in it (`"` or `'`) is refused by the router, and with it the whole commit. The router's words are in the error.
+
+## Coming from the earlier provider
+
+A `moved` block carries the state of the earlier provider's resource over, without hand-made import blocks. The path goes with it, the router is read back on the refresh that follows, and the first apply adds what the new configuration declares — and touches nothing else:
+
+```terraform
+moved {
+  from = vyos_config_block_tree.lan
+  to   = vyos_config_tree.lan
+}
+```
+
+The earlier provider's `vyos_config_block_tree` and `vyos_config` are accepted; anything else is refused. The move needs Terraform or OpenTofu 1.8 or later. What the new configuration does not declare stays on the router, whatever the old one owned: declare it, or import the resource to take it down.
 
 ## Import
 

@@ -374,7 +374,13 @@ func (r *configTreeResource) expandDeclaration(m configTreeModel, s *converge.Sp
 	if len(known) == 0 {
 		return
 	}
-	if r.router == nil || r.router.kindOf == nil {
+	if r.router == nil {
+		// The provider is not configured yet — tofu validate, or a configure
+		// deferred over unknown arguments: the split waits for the catalog
+		// the configured provider will have.
+		return
+	}
+	if r.router.kindOf == nil {
 		diags.AddAttributeError(path.Root(attrDeclaration), "The node catalog is required",
 			"declaration needs the node catalog of the router's version, which tells a leaf from a multi node: "+
 				"use a version the provider carries, or give the catalog in catalog_file.")

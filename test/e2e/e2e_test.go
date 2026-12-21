@@ -144,6 +144,16 @@ resource "vyos_config_tree" "https" {
   }
 }
 
+# The renderer's flat map: the catalog says what each entry is. A multi
+# node takes a JSON array made with jsonencode.
+resource "vyos_config_tree" "ssh" {
+  path = "service ssh"
+
+  declaration = {
+    "port" = jsonencode(["22"])
+  }
+}
+
 # A tag node: one named node per value, with what is under each declared by
 # a path through it.
 resource "vyos_config_tree" "routes" {

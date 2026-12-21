@@ -202,7 +202,7 @@ A value with a double or single quote in it (`"` or `'`) is refused by the route
 
 ## Coming from the earlier provider
 
-A `moved` block carries the state of the earlier provider's resource over, without hand-made import blocks. The path goes with it, the router is read back on the refresh that follows, and the first apply adds what the new configuration declares — and touches nothing else:
+A `moved` block carries the state of the earlier provider's resource over, without hand-made import blocks. The path goes with it, the router is read back on the refresh that follows, and the first apply follows the mode of the new configuration: in `declared` mode (the default) it adds what the configuration declares and touches nothing else; in `subtree` mode everything under the path that the configuration does not declare is removed, as `subtree` always does — read the plan first. What the old configuration owned but the new one does not declare stays on the router in `declared` mode: declare it, or import the resource to take it down.
 
 ```terraform
 moved {
@@ -211,7 +211,7 @@ moved {
 }
 ```
 
-The earlier provider's `vyos_config_block_tree` and `vyos_config` are accepted; anything else is refused. The move needs Terraform or OpenTofu 1.8 or later. What the new configuration does not declare stays on the router, whatever the old one owned: declare it, or import the resource to take it down.
+The earlier provider's `vyos_config_block_tree` and `vyos_config` are accepted; anything else is refused. The move needs Terraform or OpenTofu 1.8 or later. Several `vyos_config` under one parent move into several trees on the same path, which resources support: each declares its own nodes.
 
 ## Import
 

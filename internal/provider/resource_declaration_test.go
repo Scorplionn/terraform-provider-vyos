@@ -134,6 +134,27 @@ func TestResourceEmptyValueIsAFlag(t *testing.T) {
 	}
 }
 
+// A declaration with the provider not configured yet — tofu validate, or a
+// configure deferred over unknown arguments — waits: no error, and nothing
+// split.
+func TestResourceDeclarationWaitsForTheRouter(t *testing.T) {
+	r := &configTreeResource{}
+	m := configTreeModel{
+		Path: types.StringValue("system"),
+		Mode: types.StringValue("declared"),
+		Declaration: types.MapValueMust(types.StringType, map[string]attr.Value{
+			"host-name": types.StringValue("edge-01"),
+		}),
+	}
+	spec, diags := r.declaration(m, types.MapNull(types.StringType))
+	if diags.HasError() {
+		t.Fatalf("declaration() without a router: %v", diags)
+	}
+	if len(spec.Values) != 0 || len(spec.Lists) != 0 || len(spec.Flags) != 0 {
+		t.Errorf("the declaration was split without the catalog: %v", spec.Values)
+	}
+}
+
 // The plan modifier sorts the JSON arrays of nodes, so that a set the
 // router orders its own way does not show a change at every plan.
 func TestResourceDeclarationPlanIsCanonical(t *testing.T) {

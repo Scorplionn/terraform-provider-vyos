@@ -5,9 +5,13 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -23,18 +27,19 @@ import (
 
 // Names of the arguments, for diagnostics that point at one.
 const (
-	attrPath       = "path"
-	attrMode       = "mode"
-	attrValues     = "values"
-	attrLists      = "lists"
-	attrFlags      = "flags"
-	attrSecrets    = "secrets"
-	attrSecretsWO  = "secrets_wo"
-	attrWOKeys     = "secrets_wo_keys"
-	attrWOVersion  = "secrets_wo_version"
-	attrWODigests  = "secrets_wo_digests"
-	attrIgnoreKeys = "ignore_keys"
-	attrForeign    = "foreign"
+	attrPath        = "path"
+	attrMode        = "mode"
+	attrValues      = "values"
+	attrLists       = "lists"
+	attrFlags       = "flags"
+	attrDeclaration = "declaration"
+	attrSecrets     = "secrets"
+	attrSecretsWO   = "secrets_wo"
+	attrWOKeys      = "secrets_wo_keys"
+	attrWOVersion   = "secrets_wo_version"
+	attrWODigests   = "secrets_wo_digests"
+	attrIgnoreKeys  = "ignore_keys"
+	attrForeign     = "foreign"
 )
 
 // rootID is the ID of the whole-configuration resource, which has no path.
@@ -54,6 +59,7 @@ var (
 	_ resource.ResourceWithImportState    = &configTreeResource{}
 	_ resource.ResourceWithModifyPlan     = &configTreeResource{}
 	_ resource.ResourceWithValidateConfig = &configTreeResource{}
+	_ resource.ResourceWithMoveState      = &configTreeResource{}
 )
 
 type configTreeModel struct {
@@ -63,6 +69,7 @@ type configTreeModel struct {
 	Values           types.Map    `tfsdk:"values"`
 	Lists            types.Map    `tfsdk:"lists"`
 	Flags            types.Set    `tfsdk:"flags"`
+	Declaration      types.Map    `tfsdk:"declaration"`
 	Secrets          types.Map    `tfsdk:"secrets"`
 	SecretsWO        types.Map    `tfsdk:"secrets_wo"`
 	SecretsWOVersion types.String `tfsdk:"secrets_wo_version"`
@@ -77,8 +84,14 @@ func (r *configTreeResource) Metadata(_ context.Context, req resource.MetadataRe
 }
 
 func (r *configTreeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = configTreeSchema()
+}
+
+// configTreeSchema is the schema of vyos_config_tree. MoveState builds the
+// moved target state against the same schema.
+func configTreeSchema() schema.Schema {
 	const relative = "Paths are relative to `path` and written the way the CLI shows them. "
-	resp.Schema = schema.Schema{
+	return schema.Schema{
 		MarkdownDescription: "The configuration under one path of a VyOS router, declared in full. " +
 			"A write is one commit, and the router is read back afterwards: the resource reports success only when the router " +
 			"has the declared configuration. What the resource owns is set by `mode`: with `declared` it is the nodes it declares " +
@@ -106,7 +119,7 @@ func (r *configTreeResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				ElementType: types.StringType,
 				MarkdownDescription: relative + "Each names a node that must carry exactly this one value: a leaf (`host-name = \"vyos\"`), " +
 					"or a multi node that must be left with this one value alone (`address = \"192.0.2.1/24\"` takes the node's other values away). " +
-					"The empty value asks only for the node to exist.",
+					"The empty value is refused: a node that only has to exist is declared in `flags`.",
 			},
 			attrLists: schema.MapAttribute{
 				Optional:    true,
@@ -120,7 +133,19 @@ func (r *configTreeResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Optional:    true,
 				ElementType: types.StringType,
 				MarkdownDescription: relative + "Nodes that must exist, whatever their contents: `disable`, or `ethernet eth0` for an interface " +
-					"that other resources fill. A flag never removes what is under the node.",
+					"that other resources fill. A flag never removes what is under the node. This is the one way to declare a node " +
+					"that only has to exist: an empty value in `values` or `secrets` is refused.",
+			},
+			attrDeclaration: schema.MapAttribute{
+				Optional:      true,
+				ElementType:   types.StringType,
+				PlanModifiers: []planmodifier.Map{declarationCanonical{}},
+				MarkdownDescription: relative + "One map for what `values`, `lists` and `flags` split by the kind of the node: the key is a path " +
+					"relative to `path`, and the catalog of the router's version says what the node is. A leaf takes the value; " +
+					"a multi or a tag node takes a JSON array of strings, made with `jsonencode` (the multi's values, or the tag " +
+					"node's node names); an empty string declares the node as a flag. An entry may not name a node that `values`, " +
+					"`secrets`, `lists` or `flags` name, and the catalog must know the node, or the entry is refused. " +
+					"The arrays are read as sets: their order means nothing, and the state keeps them sorted.",
 			},
 			attrSecrets: schema.MapAttribute{
 				Optional:    true,
@@ -273,7 +298,8 @@ func knownLists(m types.Map) (map[string][]string, diag.Diagnostics) {
 
 // declaration turns the model into a spec. Write-only secrets are not in
 // the plan model; they come from the configuration via wo, null for none.
-func (m configTreeModel) declaration(wo types.Map) (converge.Spec, diag.Diagnostics) {
+// The declaration map is expanded by the node catalog, which the router holds.
+func (r *configTreeResource) declaration(m configTreeModel, wo types.Map) (converge.Spec, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	s := converge.Spec{}
 
@@ -289,6 +315,15 @@ func (m configTreeModel) declaration(wo types.Map) (converge.Spec, diag.Diagnost
 	s.Mode = mode
 
 	s.Values = knownStringMap(m.Values)
+	// One way to declare a node that only has to exist: flags. The engine
+	// would take an empty value as one, but the renderer needs the rule kept.
+	for k, v := range s.Values {
+		if v == "" {
+			diags.AddAttributeError(path.Root(attrValues).AtMapKey(k), "An empty value is a flag",
+				fmt.Sprintf("%q is declared with an empty value: declare a node that only has to exist in flags.", k))
+			delete(s.Values, k)
+		}
+	}
 	groups := []struct {
 		attr string
 		m    types.Map
@@ -301,6 +336,11 @@ func (m configTreeModel) declaration(wo types.Map) (converge.Spec, diag.Diagnost
 			if _, also := s.Values[k]; also {
 				diags.AddAttributeError(path.Root(g.attr).AtMapKey(k), "Declared twice",
 					fmt.Sprintf("%q names the same node as an entry of another argument; a node is declared once.", k))
+				continue
+			}
+			if v == "" {
+				diags.AddAttributeError(path.Root(g.attr).AtMapKey(k), "An empty value is a flag",
+					fmt.Sprintf("%q is declared with an empty value: declare a node that only has to exist in flags.", k))
 				continue
 			}
 			s.Values[k] = v
@@ -321,5 +361,119 @@ func (m configTreeModel) declaration(wo types.Map) (converge.Spec, diag.Diagnost
 		}
 		s.Ignore = append(s.Ignore, parts)
 	}
+	r.expandDeclaration(m, &s, &diags)
 	return s, diags
+}
+
+// expandDeclaration splits the flat map of declaration into values, lists and flags, by
+// the kind of each node as the catalog says. An entry may not name a node
+// another argument declares, and the catalog must know the node: without the
+// kind there is no saying where the value belongs.
+func (r *configTreeResource) expandDeclaration(m configTreeModel, s *converge.Spec, diags *diag.Diagnostics) {
+	known := knownStringMap(m.Declaration)
+	if len(known) == 0 {
+		return
+	}
+	if r.router == nil || r.router.kindOf == nil {
+		diags.AddAttributeError(path.Root(attrDeclaration), "The node catalog is required",
+			"declaration needs the node catalog of the router's version, which tells a leaf from a multi node: "+
+				"use a version the provider carries, or give the catalog in catalog_file.")
+		return
+	}
+	for k, v := range known {
+		if _, also := s.Values[k]; also {
+			diags.AddAttributeError(path.Root(attrDeclaration).AtMapKey(k), "Declared twice",
+				fmt.Sprintf("%q names a node that values, secrets or secrets_wo declare; a node is declared once.", k))
+			continue
+		}
+		if _, also := s.Lists[k]; also {
+			diags.AddAttributeError(path.Root(attrDeclaration).AtMapKey(k), "Declared twice",
+				fmt.Sprintf("%q names a node that lists declares; a node is declared once.", k))
+			continue
+		}
+		if _, also := s.Flags[k]; also {
+			diags.AddAttributeError(path.Root(attrDeclaration).AtMapKey(k), "Declared twice",
+				fmt.Sprintf("%q names a node that flags declares; a node is declared once.", k))
+			continue
+		}
+		parts, err := catalog.SplitPath(k)
+		if err != nil {
+			diags.AddAttributeError(path.Root(attrDeclaration).AtMapKey(k), "Not a path", err.Error())
+			continue
+		}
+		kind, ok := r.router.kindOf(append(append([]string{}, s.Path...), parts...))
+		if !ok {
+			diags.AddAttributeError(path.Root(attrDeclaration).AtMapKey(k), "The node is not in the catalog",
+				fmt.Sprintf("The catalog of the router's version does not know %q, so its kind is not known: "+
+					"declare it in values, lists or flags instead.", k))
+			continue
+		}
+		if v == "" {
+			s.Flags[k] = true
+			continue
+		}
+		switch kind {
+		case catalog.KindLeaf:
+			s.Values[k] = v
+		case catalog.KindMulti, catalog.KindTag:
+			var vs []string
+			if err := json.Unmarshal([]byte(v), &vs); err != nil {
+				diags.AddAttributeError(path.Root(attrDeclaration).AtMapKey(k), "Not a JSON array",
+					fmt.Sprintf("The node is a %s: its value in declaration is a JSON array of strings, made with jsonencode, and %q is not one.", kind, v))
+				continue
+			}
+			s.Lists[k] = vs
+		default:
+			diags.AddAttributeError(path.Root(attrDeclaration).AtMapKey(k), "The node takes no value",
+				fmt.Sprintf("%q is a %s: it has no value of its own. Declare it as a flag, an empty string in declaration, "+
+					"or name its children.", k, kind))
+		}
+	}
+}
+
+// declarationJSON makes the canonical form of a node's values in the flat map: a
+// JSON array with the values sorted, so that a set the router orders its
+// own way reads back as what was declared.
+func declarationJSON(vs []string) string {
+	s := slices.Clone(vs)
+	sort.Strings(s)
+	b, err := json.Marshal(s)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+// declarationCanonical sorts the JSON arrays of the nodes map in the plan. The
+// state keeps them sorted, and an array written in another order would
+// otherwise show a change at every plan, though nothing is sent.
+type declarationCanonical struct{ planmodifier.Map }
+
+func (declarationCanonical) PlanModifyMap(ctx context.Context, req planmodifier.MapRequest, resp *planmodifier.MapResponse) {
+	if req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+	els := map[string]attr.Value{}
+	for k, v := range req.PlanValue.Elements() {
+		str, ok := v.(types.String)
+		if !ok || str.IsNull() || str.IsUnknown() {
+			els[k] = v
+			continue
+		}
+		var arr []string
+		if err := json.Unmarshal([]byte(str.ValueString()), &arr); err != nil {
+			els[k] = v
+			continue
+		}
+		els[k] = types.StringValue(declarationJSON(arr))
+	}
+	resp.PlanValue = types.MapValueMust(types.StringType, els)
+}
+
+func (declarationCanonical) Description(ctx context.Context) string {
+	return "Sorts the JSON arrays of declaration, which the state keeps sorted."
+}
+
+func (declarationCanonical) MarkdownDescription(ctx context.Context) string {
+	return declarationCanonical{}.Description(ctx)
 }

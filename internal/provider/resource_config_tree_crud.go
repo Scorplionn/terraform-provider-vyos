@@ -42,7 +42,7 @@ func (r *configTreeResource) ready(diags *diag.Diagnostics) bool {
 // are sent once, as commands, never compared as values: the router rewrites
 // or drops them on commit, and what it makes of them is the resource's to remove.
 func (r *configTreeResource) checked(ctx context.Context, m configTreeModel, wo types.Map) (converge.Spec, []vyosapi.Operation, diag.Diagnostics) {
-	all, diags := m.declaration(wo)
+	all, diags := r.declaration(m, wo)
 	if diags.HasError() {
 		return all, nil, diags
 	}
@@ -198,7 +198,7 @@ func (r *configTreeResource) Read(ctx context.Context, req resource.ReadRequest,
 	// Write-only secrets are not checked here: a Read error would stop the
 	// apply that changes secrets_wo_version before the update that resends
 	// them. ModifyPlan checks them.
-	spec, diags := state.declaration(types.MapNull(types.StringType))
+	spec, diags := r.declaration(state, types.MapNull(types.StringType))
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -242,7 +242,7 @@ func (r *configTreeResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if len(digests) == 0 {
 		return
 	}
-	spec, diags := state.declaration(types.MapNull(types.StringType))
+	spec, diags := r.declaration(state, types.MapNull(types.StringType))
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -296,7 +296,7 @@ func (r *configTreeResource) Update(ctx context.Context, req resource.UpdateRequ
 		kept = slices.DeleteFunc(kept, func(p string) bool { return dropped[p] })
 	}
 	// The nodes the resource gave up go off the router with this update, in the same commit.
-	before, diags := state.declaration(types.MapNull(types.StringType))
+	before, diags := r.declaration(state, types.MapNull(types.StringType))
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -571,10 +571,55 @@ func (r *configTreeResource) observed(ctx context.Context, m configTreeModel, sp
 		out.Flags, d = types.SetValueFrom(ctx, types.StringType, flags)
 		diags.Append(d...)
 	}
+	if !m.Declaration.IsNull() {
+		out.Declaration, d = r.observedDeclaration(ctx, m.Declaration, spec.Path, o)
+		diags.Append(d...)
+	}
 	out.Foreign, d = types.SetValueFrom(ctx, types.StringType, append([]string{}, o.Foreign...))
 	diags.Append(d...)
 	out.SecretsWO = types.MapNull(types.StringType)
 	return out, diags
+}
+
+// observedDeclaration is the declaration map as the router has it: a leaf the value the
+// router holds, a multi or a tag node its values sorted, and a node the
+// router does not have is left out, so the next plan shows it made.
+func (r *configTreeResource) observedDeclaration(ctx context.Context, m types.Map, base []string, o converge.Observed) (types.Map, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	known := knownStringMap(m)
+	if r.router == nil || r.router.kindOf == nil || len(known) == 0 {
+		return m, diags
+	}
+	els := map[string]attr.Value{}
+	for k, v := range known {
+		parts, err := catalog.SplitPath(k)
+		if err != nil {
+			els[k] = types.StringValue(v)
+			continue
+		}
+		kind, ok := r.router.kindOf(append(append([]string{}, base...), parts...))
+		if !ok {
+			els[k] = types.StringValue(v)
+			continue
+		}
+		switch {
+		case v == "":
+			if o.Flags[k] {
+				els[k] = types.StringValue("")
+			}
+		case kind == catalog.KindLeaf:
+			if got, held := o.Values[k]; held {
+				els[k] = types.StringValue(got)
+			}
+		case kind == catalog.KindMulti || kind == catalog.KindTag:
+			if vs, held := o.Lists[k]; held {
+				els[k] = types.StringValue(declarationJSON(vs))
+			}
+		default:
+			els[k] = types.StringValue(v)
+		}
+	}
+	return types.MapValueMust(types.StringType, els), diags
 }
 
 // adoptedModel adopts the router's configuration as the state after an
@@ -613,6 +658,7 @@ func adoptedModel(ctx context.Context, p []string, f converge.Facts, kindOf conv
 		Values:           types.MapNull(types.StringType),
 		Lists:            types.MapNull(stringSet),
 		Flags:            types.SetNull(types.StringType),
+		Declaration:      types.MapNull(types.StringType),
 		Secrets:          types.MapNull(types.StringType),
 		SecretsWO:        types.MapNull(types.StringType),
 		SecretsWOVersion: types.StringNull(),

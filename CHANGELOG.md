@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-21
+
+### Added
+
+- `declaration`: everything the resource is to hold under `path`, in one flat map, for what a renderer emits. The key is a path relative to `path`, and the node catalog of the router's version says what the node is, so the value follows: a leaf takes the value, a multi or a tag node takes a JSON array made with `jsonencode`, an empty string declares the node as a flag. An entry may not name a node another argument declares, and the catalog must know the node. The arrays are read as sets: their order means nothing, and the state keeps them sorted.
+- A `moved` block from the earlier provider's `vyos_config_block_tree` and `vyos_config` (Terraform or OpenTofu 1.8 or later). The path is carried over, the router is read back on the refresh that follows, and the first apply adds what the new configuration declares — without touching the rest, so a fleet moves without hand-made import blocks.
+
+### Changed
+
+- An empty value in `values` or `secrets` is refused: a node that only has to exist is declared in `flags`, which is the one way.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

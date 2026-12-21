@@ -170,6 +170,25 @@ resource "vyos_config_tree" "api" {
 
 `secrets_wo` needs OpenTofu 1.11 or later, or Terraform 1.11 or later.
 
+### One map for everything
+
+For a configuration a renderer produces, `declaration` holds what `values`, `lists` and `flags` split by the kind of the node. The key is a path relative to `path`; the catalog of the router's version says what the node is, and the value follows:
+
+```terraform
+resource "vyos_config_tree" "system" {
+  path = "system"
+
+  declaration = {
+    "host-name"     = "edge-01"
+    "name-server"   = jsonencode(["192.0.2.53", "8.8.8.8"])
+    "syslog"        = ""
+    "syslog remote" = jsonencode(["192.0.2.99"])
+  }
+}
+```
+
+A leaf takes the value; a multi or a tag node takes a JSON array made with `jsonencode` — the multi's values, or the tag node's node names; an empty string declares the node as a flag, which is also the one way to declare a node that only has to exist: an empty value in `values` or `secrets` is refused. The catalog must know the node, and no other argument may declare it. The arrays are read as sets: their order means nothing, and the state keeps them sorted.
+
 ### The API's own keys
 
 A resource that owns the keys of the API works like any other, with two limits, measured on a router:
@@ -180,6 +199,19 @@ A resource that owns the keys of the API works like any other, with two limits, 
 ### Values the router refuses
 
 A value with a double or single quote in it (`"` or `'`) is refused by the router, and with it the whole commit. The router's words are in the error.
+
+## Coming from the earlier provider
+
+A `moved` block carries the state of the earlier provider's resource over, without hand-made import blocks. The path goes with it, the router is read back on the refresh that follows, and the first apply adds what the new configuration declares — and touches nothing else:
+
+```terraform
+moved {
+  from = vyos_config_block_tree.lan
+  to   = vyos_config_tree.lan
+}
+```
+
+The earlier provider's `vyos_config_block_tree` and `vyos_config` are accepted; anything else is refused. The move needs Terraform or OpenTofu 1.8 or later. What the new configuration does not declare stays on the router, whatever the old one owned: declare it, or import the resource to take it down.
 
 ## Import
 
@@ -202,14 +234,15 @@ The ID `root` is the resource about the whole configuration, whose path is the e
 
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
-- `flags` (Set of String) Paths are relative to `path` and written the way the CLI shows them. Nodes that must exist, whatever their contents: `disable`, or `ethernet eth0` for an interface that other resources fill. A flag never removes what is under the node.
+- `declaration` (Map of String) Paths are relative to `path` and written the way the CLI shows them. One map for what `values`, `lists` and `flags` split by the kind of the node: the key is a path relative to `path`, and the catalog of the router's version says what the node is. A leaf takes the value; a multi or a tag node takes a JSON array of strings, made with `jsonencode` (the multi's values, or the tag node's node names); an empty string declares the node as a flag. An entry may not name a node that `values`, `secrets`, `lists` or `flags` name, and the catalog must know the node, or the entry is refused. The arrays are read as sets: their order means nothing, and the state keeps them sorted.
+- `flags` (Set of String) Paths are relative to `path` and written the way the CLI shows them. Nodes that must exist, whatever their contents: `disable`, or `ethernet eth0` for an interface that other resources fill. A flag never removes what is under the node. This is the one way to declare a node that only has to exist: an empty value in `values` or `secrets` is refused.
 - `ignore_keys` (Set of String) Paths are relative to `path` and written the way the CLI shows them. What this resource leaves alone, such as `hw-id`, which the router sets itself. In `subtree` mode it is not removed, and neither is any node it is under.
 - `lists` (Map of Set of String) Paths are relative to `path` and written the way the CLI shows them. Each names a node that must carry exactly these values and no others: a multi node (`name-server = ["1.1.1.1", "8.8.8.8"]`), or a tag node, whose values are nodes of their own (`rule = ["10", "20"]` removes every other rule, with what is under it). The order of the values means nothing. An empty list removes every value.
 - `mode` (String) How much of what is under `path` the resource owns. `declared`: the nodes it declares and nothing else. `subtree`: everything under `path`; what it does not declare, and does not ignore, is removed. Default `declared`.
 - `secrets` (Map of String, Sensitive) Paths are relative to `path` and written the way the CLI shows them. What `values` is, for values that must not be shown in the plan. They are still written to the state, and compared with the router: for what the router keeps as it was sent.
 - `secrets_wo` (Map of String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Paths are relative to `path` and written the way the CLI shows them. What `values` is, for values that must not be written anywhere, neither to the plan nor to the state. Needs Terraform or OpenTofu 1.11 or later. They are sent when the resource is created and whenever `secrets_wo_version` changes, and never compared as values are: that is for nodes whose value the router rewrites when it commits, such as `plaintext-password`. After they were sent the router is asked to hold them all the same: as they were sent, or as the hash it makes of them, which is checked for the password of a login user and for the key of an SNMPv3 user. What it holds then is kept as a digest, with which every later plan tells whether a write-only secret was changed on the router. What the router made of such a value, as the hash of a password, goes with it.
 - `secrets_wo_version` (String) Any string that changes when `secrets_wo` change. It is what makes Terraform send them again: the secrets themselves are nowhere to compare with. It is also the way out of a plan that fails because a write-only secret was changed on the router: change it, and the secrets are sent again.
-- `values` (Map of String) Paths are relative to `path` and written the way the CLI shows them. Each names a node that must carry exactly this one value: a leaf (`host-name = "vyos"`), or a multi node that must be left with this one value alone (`address = "192.0.2.1/24"` takes the node's other values away). The empty value asks only for the node to exist.
+- `values` (Map of String) Paths are relative to `path` and written the way the CLI shows them. Each names a node that must carry exactly this one value: a leaf (`host-name = "vyos"`), or a multi node that must be left with this one value alone (`address = "192.0.2.1/24"` takes the node's other values away). The empty value is refused: a node that only has to exist is declared in `flags`.
 
 ### Read-Only
 

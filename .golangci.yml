@@ -1,0 +1,27 @@
+# The checks every change goes through: golangci-lint run
+version: "2"
+
+run:
+  # The end-to-end test is built only with its tag; it is code all the same.
+  build-tags:
+    - e2e
+
+linters:
+  # errcheck, govet, ineffassign, staticcheck, unused
+  default: standard
+  enable:
+    # A provider holds an API key and sends commands to a router: worth
+    # the security checks.
+    - gosec
+    - misspell
+    - unconvert
+    - whitespace
+
+formatters:
+  enable:
+    - gofmt
+
+issues:
+  # Show everything: the code base is small enough to keep at zero.
+  max-issues-per-linter: 0
+  max-same-issues: 0

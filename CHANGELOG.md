@@ -1,0 +1,26 @@
+# Changelog
+
+All notable changes to the provider are documented here.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-20
+
+### Added
+
+- The provider, talking to one VyOS router through its HTTPS API and by nothing else.
+- `vyos_config_tree`: the configuration under one path, declared in full. A write is one commit, and the router is read back before success is reported. `values`, `lists`, `flags`, `secrets`, `secrets_wo` and `ignore_keys`; `declared` and `subtree` modes; `foreign` for what the router has that the resource does not own; import by path. A `secrets_wo` value is in no plan and in no state; its path is in the state, so that the node is taken away when the resource is destroyed, together with what the router made of the value, as the hash of a password.
+- After `secrets_wo` values were sent, the router is checked to hold them: as they were sent, or as what its commit makes of them, which the provider makes again from the value and compares. It is checked for the password of a login user (`plaintext-password`, which the router replaces with a SHA-512 crypt hash) and for the passphrase of an SNMPv3 user (which it replaces with a key of its `engineid`). What the router holds is kept in the state as a digest, `secrets_wo_digests`, and nothing of the value. Every plan checks the router against these digests, and fails with `A write-only secret was changed on the router` when one was changed on the router, naming the nodes; change `secrets_wo_version` to have the secrets sent again. A state from before keeps no digests and is checked as before.
+- Node catalogs of VyOS 1.5.0 and 1.5.1, embedded in the provider. Every path is checked at plan time. A catalog of the router's own version, taken from the router with `tools/vyos-node-catalog.py`, can be given in `catalog_file`.
+- A change under `service https`, which restarts the API, is applied like any other: the provider waits for the API and makes again what the restart swallowed. When the router still differs after such a change, the error says that the commit may have been refused in the background, where only the router's log tells of it.
+- A warning, not an error, when a change takes the key the provider signs with off the router: nothing can be read back then. A resource being destroyed leaves the state; one that was created or updated stays in the state, and the next refresh fails until the provider is configured with a key the router still has.
+- A warning when the router's address is `http://` and not a loopback address: the API key then travels unencrypted.
+- What the resource declared at the last apply and does not declare any more is removed from the router at the next apply, in the same commit as the rest of the change, in either mode.
+- The values of a multi node in `lists` may have spaces in them, as an `openvpn-option`; the value of a tag node, which is a component of the path, is refused when the catalog knows the node for a tag node.
+- `VYOS_URL` works: `url` was required in the configuration, so the environment variable was never read. Any argument that is not known yet, as when a value comes from another resource's attribute, defers configuring the provider to apply.
+- A request that failed in a way that may be sent again waits before the router is read again: as after a change under `service https`, or for a pause that grows with the attempts. A reading that meets the restart of the API is tried a couple of times over a couple of seconds, and one that goes on is said as it is.
+- Importing an ID the router has nothing under is refused, instead of making a resource over nothing.
+- The whole configuration cannot be owned in `subtree` mode.
+- A value of `VYOS_SAVE` or `VYOS_INSECURE_SKIP_VERIFY` that is not a boolean is an error, naming the words it takes.

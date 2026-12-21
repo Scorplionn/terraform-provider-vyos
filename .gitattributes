@@ -1,0 +1,3 @@
+*.json.gz binary
+*.zip binary
+go.sum linguist-generated=true -diff

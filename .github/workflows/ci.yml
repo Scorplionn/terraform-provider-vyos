@@ -1,0 +1,107 @@
+# What every change goes through. Nothing here publishes: a release is
+# made by a person, from a commit these checks have passed on.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: The dependencies are exactly what the code needs
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+      - name: Install the linter
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16.0
+          install-only: true
+      - name: Formatting
+        run: golangci-lint fmt --diff ./...
+      - name: Lint
+        run: golangci-lint run ./...
+      - name: Vet
+        run: go vet -tags e2e ./...
+      - name: Test
+        run: go test -count=1 -race ./...
+
+  build:
+    name: Build everything goreleaser builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: A snapshot release, without signing or publishing
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: "~> v2"
+          args: release --snapshot --clean --skip=sign,publish
+
+  docs:
+    name: The documentation is in step with the schema
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: The schema sections of the documentation, rendered again
+        run: go tool tfplugindocs generate --provider-name vyos
+      - name: Nothing has drifted
+        run: |
+          if [ -n "$(git status --porcelain -- docs/)" ]; then
+            echo "::error::the schema sections of docs/ are out of step with the provider's schema: run go tool tfplugindocs generate --provider-name vyos and commit the result"
+            git status --porcelain -- docs/
+            exit 1
+          fi
+
+  e2e:
+    name: Through OpenTofu ${{ matrix.opentofu }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest release the provider works with, and the newest one
+        # tested.
+        opentofu: ["1.11.14", "1.13.12"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # v2 and later knows provider_acceptance_tests and runs on Node 24;
+      # the v1 line, where @v1 pointed, knows neither.
+      - uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_version: v${{ matrix.opentofu }}
+          tofu_wrapper: false
+          provider_acceptance_tests: true
+      - name: Apply a configuration through OpenTofu, against the fake router
+        run: go test -tags e2e -count=1 -timeout 30m -v ./test/e2e

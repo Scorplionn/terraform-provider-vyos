@@ -1,0 +1,46 @@
+# Binaries
+/bin/
+/terraform-provider-vyos
+/terraform-provider-vyos_*
+
+# What goreleaser leaves behind on a local run
+/dist/
+
+# Local OpenTofu/Terraform runs
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+crash.log
+*.tfplan
+
+# The provider's documentation (docs/) and examples (examples/) are written
+# and reviewed by hand: they are part of the repository.
+
+# What the release workflow takes the release notes from, and goreleaser
+# takes the notes themselves from it in CI.
+.release-notes.md
+
+# Go test and tooling artefacts
+*.test
+*.out
+coverage.html
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+
+# Secrets picked up from a router while testing, and GPG key backups;
+# never commit these
+*.pem
+*.key
+*.asc
+secrets*.yaml
+secrets*.json
+
+# Python bytecode of the local tools
+__pycache__/
+
+# The OpenTofu binary downloaded for the end-to-end test
+.tofu/

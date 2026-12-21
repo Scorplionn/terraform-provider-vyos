@@ -1,0 +1,83 @@
+# The release: goreleaser builds, signs and uploads it on a version tag
+# (.github/workflows/release.yml). Nothing publishes from anywhere else.
+#
+# The registries take the assets of the GitHub release, and want them
+# named and laid out a particular way:
+#   - an archive terraform-provider-vyos_<version>_<os>_<arch>.zip, with
+#     the executable on its top level and nothing beside it; OpenTofu and
+#     Terraform unpack it into the package directory and look for the
+#     executable there, skipping directories;
+#   - terraform-provider-vyos_<version>_manifest.json, without which the
+#     registry takes the provider for protocol 5.0;
+#   - the checksums, and the signature beside them, for the same files.
+version: 2
+
+project_name: terraform-provider-vyos
+
+builds:
+  - env:
+      - CGO_ENABLED=0
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    flags:
+      - -trimpath
+    ldflags:
+      - "-s -w -X main.version={{ .Version }}"
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64, "386", arm]
+    goarm: ["6"]
+    ignore:
+      - goos: darwin
+        goarch: "386"
+      - goos: darwin
+        goarch: arm
+      - goos: windows
+        goarch: "386"
+      - goos: windows
+        goarch: arm
+    # The executable is on the top level of the archive, under a name that
+    # starts with terraform-provider-.
+    binary: "{{ .ProjectName }}_v{{ .Version }}"
+archives:
+  - formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      # The executable alone: the registries want nothing else in the zip.
+      - none*
+
+checksum:
+  name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
+  algorithm: sha256
+  extra_files:
+    - glob: terraform-registry-manifest.json
+      name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"
+
+release:
+  # The notes are the version's own section of CHANGELOG.md, which the
+  # workflow extracts and names with --release-notes: header_from_file has
+  # become a feature of goreleaser Pro.
+  draft: false
+  prerelease: auto
+  extra_files:
+    - glob: terraform-registry-manifest.json
+      name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"
+
+signs:
+  # The checksums file is signed; it covers every archive and the manifest.
+  # The key is unlocked headless, with the passphrase from the environment.
+  - artifacts: checksum
+    args:
+      - --batch
+      - --pinentry-mode
+      - loopback
+      - --passphrase
+      - "{{ .Env.GPG_PASSPHRASE }}"
+      - --local-user
+      - "{{ .Env.GPG_FINGERPRINT }}"
+      - --output
+      - ${signature}
+      - --detach-sign
+      - ${artifact}
+
+changelog:
+  # A second list of changes would be a second place to be out of step in.
+  disable: true

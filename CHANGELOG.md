@@ -4,6 +4,12 @@ All notable changes to the provider are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] - 2026-12-22
+
+### Fixed
+
+- A `declaration` array written in another order than sorted no longer fails the plan with "Provider produced invalid plan … does not match config value". The plan sorted the arrays, and the plan of an argument that is not computed must be its configuration. The plan now keeps the array as written, and so does the state while the router holds the same values, in any order and with any repeats; values the router holds besides come back sorted, and the next plan shows the declared array. A state written by 0.1.3 or earlier holds the arrays sorted: a configuration in another order shows the array as changed once, with nothing sent to the router. Found in 0.1.3.
+
 ## [0.1.3] - 2026-12-22
 
 ### Fixed

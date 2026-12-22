@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -137,15 +136,14 @@ func configTreeSchema() schema.Schema {
 					"that only has to exist: an empty value in `values` or `secrets` is refused.",
 			},
 			attrDeclaration: schema.MapAttribute{
-				Optional:      true,
-				ElementType:   types.StringType,
-				PlanModifiers: []planmodifier.Map{declarationCanonical{}},
+				Optional:    true,
+				ElementType: types.StringType,
 				MarkdownDescription: relative + "One map for what `values`, `lists` and `flags` split by the kind of the node: the key is a path " +
 					"relative to `path`, and the catalog of the router's version says what the node is. A leaf takes the value; " +
 					"a multi or a tag node takes a JSON array of strings, made with `jsonencode` (the multi's values, or the tag " +
 					"node's node names); an empty string declares the node as a flag. An entry may not name a node that `values`, " +
 					"`secrets`, `lists` or `flags` name, and the catalog must know the node, or the entry is refused. " +
-					"The arrays are read as sets: their order means nothing, and the state keeps them sorted.",
+					"The arrays are read as sets: their order means nothing, and the state keeps them as written while the router holds the same values.",
 			},
 			attrSecrets: schema.MapAttribute{
 				Optional:    true,
@@ -438,8 +436,8 @@ func (r *configTreeResource) expandDeclaration(m configTreeModel, s *converge.Sp
 }
 
 // declarationJSON makes the canonical form of a node's values in the flat map: a
-// JSON array with the values sorted, so that a set the router orders its
-// own way reads back as what was declared.
+// JSON array with the values sorted. It is what the state gets when the router
+// holds other values than declared; see sameValues for when it holds the same.
 func declarationJSON(vs []string) string {
 	s := slices.Clone(vs)
 	sort.Strings(s)
@@ -450,36 +448,28 @@ func declarationJSON(vs []string) string {
 	return string(b)
 }
 
-// declarationCanonical sorts the JSON arrays of the nodes map in the plan. The
-// state keeps them sorted, and an array written in another order would
-// otherwise show a change at every plan, though nothing is sent.
-type declarationCanonical struct{ planmodifier.Map }
-
-func (declarationCanonical) PlanModifyMap(ctx context.Context, req planmodifier.MapRequest, resp *planmodifier.MapResponse) {
-	if req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
-		return
+// sameValues tells whether a declared JSON array names the values the router
+// holds, as a set: order and repeats mean nothing. Then the state keeps the array as written: the plan of an
+// argument that is not computed must be its configuration, so the array cannot
+// be put in another order there, and a state in another order than the
+// configuration would show a change at every plan.
+func sameValues(declared string, held []string) bool {
+	var vs []string
+	if err := json.Unmarshal([]byte(declared), &vs); err != nil {
+		return false
 	}
-	els := map[string]attr.Value{}
-	for k, v := range req.PlanValue.Elements() {
-		str, ok := v.(types.String)
-		if !ok || str.IsNull() || str.IsUnknown() {
-			els[k] = v
-			continue
-		}
-		var arr []string
-		if err := json.Unmarshal([]byte(str.ValueString()), &arr); err != nil {
-			els[k] = v
-			continue
-		}
-		els[k] = types.StringValue(declarationJSON(arr))
-	}
-	resp.PlanValue = types.MapValueMust(types.StringType, els)
+	return declarationJSON(dedupe(vs)) == declarationJSON(dedupe(held))
 }
 
-func (declarationCanonical) Description(ctx context.Context) string {
-	return "Sorts the JSON arrays of declaration, which the state keeps sorted."
-}
-
-func (declarationCanonical) MarkdownDescription(ctx context.Context) string {
-	return declarationCanonical{}.Description(ctx)
+// dedupe returns the distinct values of vs, in their first order.
+func dedupe(vs []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(vs))
+	for _, v := range vs {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
 }

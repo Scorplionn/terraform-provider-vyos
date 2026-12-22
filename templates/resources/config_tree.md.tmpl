@@ -187,7 +187,7 @@ resource "vyos_config_tree" "system" {
 }
 ```
 
-A leaf takes the value; a multi or a tag node takes a JSON array made with `jsonencode` — the multi's values, or the tag node's node names; an empty string declares the node as a flag, which is also the one way to declare a node that only has to exist: an empty value in `values` or `secrets` is refused. The catalog must know the node, and no other argument may declare it. The arrays are read as sets: their order means nothing, and the state keeps them sorted.
+A leaf takes the value; a multi or a tag node takes a JSON array made with `jsonencode` — the multi's values, or the tag node's node names; an empty string declares the node as a flag, which is also the one way to declare a node that only has to exist: an empty value in `values` or `secrets` is refused. The catalog must know the node, and no other argument may declare it. The arrays are read as sets: their order means nothing, and the state keeps them as written while the router holds the same values.
 
 ### The API's own keys
 

@@ -584,7 +584,8 @@ func (r *configTreeResource) observed(ctx context.Context, m configTreeModel, sp
 }
 
 // observedDeclaration is the declaration map as the router has it: a leaf the value the
-// router holds, a multi or a tag node its values sorted, and a node the
+// router holds; a multi or a tag node the array as declared when the router
+// holds those values, its values sorted when it holds others; and a node the
 // router does not have is left out, so the next plan shows it made.
 func (r *configTreeResource) observedDeclaration(ctx context.Context, m types.Map, base []string, o converge.Observed) (types.Map, diag.Diagnostics) {
 	var diags diag.Diagnostics
@@ -615,7 +616,11 @@ func (r *configTreeResource) observedDeclaration(ctx context.Context, m types.Ma
 			}
 		case kind == catalog.KindMulti || kind == catalog.KindTag:
 			if vs, held := o.Lists[k]; held {
-				els[k] = types.StringValue(declarationJSON(vs))
+				if sameValues(v, vs) {
+					els[k] = types.StringValue(v)
+				} else {
+					els[k] = types.StringValue(declarationJSON(vs))
+				}
 			}
 		default:
 			els[k] = types.StringValue(v)

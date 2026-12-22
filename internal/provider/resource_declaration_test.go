@@ -4,19 +4,19 @@
 package provider
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/Scorplionn/terraform-provider-vyos/internal/vyosapi"
 )
 
 // The flat map is split by the kind of each node as the catalog says: a
 // leaf takes the value, a multi or a tag node takes a JSON array, an empty
-// string is a flag. The arrays the state keeps are sorted.
+// string is a flag. The state keeps the arrays as written.
 func TestResourceDeclarationDeclaredByKind(t *testing.T) {
 	h := newHarness(t, `{"system":{"host-name":"vyos"}}`, nil)
 	created := h.create(map[string]any{
@@ -40,7 +40,9 @@ func TestResourceDeclarationDeclaredByKind(t *testing.T) {
 	if nodes["host-name"] != "edge-01" {
 		t.Errorf("the leaf in the state: %q", nodes["host-name"])
 	}
-	if nodes["name-server"] != `["192.0.2.53","8.8.8.8"]` {
+	// As written, not sorted: the state after apply must be the plan, and
+	// the plan of an argument that is not computed is its configuration.
+	if nodes["name-server"] != `["8.8.8.8","192.0.2.53"]` {
 		t.Errorf("the multi in the state: %s", nodes["name-server"])
 	}
 	if nodes["syslog remote"] != `["192.0.2.99"]` {
@@ -155,22 +157,43 @@ func TestResourceDeclarationWaitsForTheRouter(t *testing.T) {
 	}
 }
 
-// The plan modifier sorts the JSON arrays of nodes, so that a set the
-// router orders its own way does not show a change at every plan.
-func TestResourceDeclarationPlanIsCanonical(t *testing.T) {
-	m := types.MapValueMust(types.StringType, map[string]attr.Value{
-		"name-server": types.StringValue(`["8.8.8.8","192.0.2.53"]`),
-		"host-name":   types.StringValue("edge-01"),
-		"broken":      types.StringValue("not json at all"),
-	})
-	req := planmodifier.MapRequest{PlanValue: m}
-	resp := &planmodifier.MapResponse{}
-	declarationCanonical{}.PlanModifyMap(context.Background(), req, resp)
-	got := knownStringMap(resp.PlanValue)
-	if got["name-server"] != `["192.0.2.53","8.8.8.8"]` {
-		t.Errorf("the sorted array: %s", got["name-server"])
+// An array in another order than the router's keeps its order in the state:
+// read back it is the same set, so nothing changes at the next plan. Values
+// the router holds that were not declared come back sorted, and the next plan
+// shows the declared array going back.
+func TestResourceDeclarationKeepsTheOrderWritten(t *testing.T) {
+	h := newHarness(t, `{"system":{"host-name":"vyos"}}`, nil)
+	args := map[string]any{
+		"path": "system",
+		"declaration": map[string]string{
+			"name-server": `["8.8.8.8","192.0.2.53"]`,
+		},
 	}
-	if got["host-name"] != "edge-01" || got["broken"] != "not json at all" {
-		t.Errorf("the untouched entries: %v", got)
+	created := h.create(args)
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	read := h.read(created.State)
+	if read.Diagnostics.HasError() {
+		t.Fatalf("Read(): %v", read.Diagnostics)
+	}
+	var m configTreeModel
+	read.State.Get(h.ctx, &m)
+	if got := knownStringMap(m.Declaration)["name-server"]; got != `["8.8.8.8","192.0.2.53"]` {
+		t.Errorf("read back, the same values in another order: %s", got)
+	}
+
+	if err := h.fr.Change([]vyosapi.Operation{
+		{Op: "set", Path: []string{"system", "name-server"}, Value: "198.51.100.1"},
+	}); err != nil {
+		t.Fatalf("Change(): %v", err)
+	}
+	read = h.read(read.State)
+	if read.Diagnostics.HasError() {
+		t.Fatalf("Read(): %v", read.Diagnostics)
+	}
+	read.State.Get(h.ctx, &m)
+	if got := knownStringMap(m.Declaration)["name-server"]; got != `["192.0.2.53","198.51.100.1","8.8.8.8"]` {
+		t.Errorf("read back, a value the router holds besides: %s", got)
 	}
 }

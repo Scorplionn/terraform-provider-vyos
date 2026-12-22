@@ -9,6 +9,7 @@ package converge
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -36,6 +37,10 @@ type Facts struct {
 func EmptyFacts(prefix []string) Facts {
 	return Facts{prefix: clone(prefix), leaves: map[string]string{}, multis: map[string][]string{}, objects: map[string][]string{}}
 }
+
+// ErrUncommitted says the answer is a diff: a commit is still running, or
+// one has left the API's session with changes.
+var ErrUncommitted = errors.New("the router's answer is a diff of changes not committed yet")
 
 // ParseFacts reads the answer to showConfig for prefix: the node's content
 // without the prefix itself. For a tag node, such as "system login user",
@@ -104,6 +109,14 @@ func (f *Facts) walk(node any, path []string, kindOf KindOf) error {
 			keys = append(keys, key)
 		}
 		sort.Strings(keys)
+		// While the API's session holds changes not committed yet, showConfig
+		// answers a diff, marking node names with +, - or >. Read as nodes,
+		// these would be planned for removal.
+		for _, key := range keys {
+			if strings.HasPrefix(key, "+") || strings.HasPrefix(key, "-") || strings.HasPrefix(key, ">") {
+				return fmt.Errorf("%w: it shows %q under %q", ErrUncommitted, key, k)
+			}
+		}
 		// The prefix itself is the resource's path, not a fact about it.
 		if len(path) > len(f.prefix) {
 			f.objects[k] = keys

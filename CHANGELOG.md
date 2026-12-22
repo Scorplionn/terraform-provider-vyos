@@ -4,6 +4,12 @@ All notable changes to the provider are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.7] - 2026-12-22
+
+### Fixed
+
+- A read made while the router is still committing a change under `service https` is waited out. The answer is then a diff, with `+`, `-` or `>` before the node names, and those were read as nodes: the next attempt tried to delete them and the router refused it ("Configuration path: [service https allow-client +address] is not valid"). Found in 0.1.6.
+
 ## [0.1.6] - 2026-12-22
 
 ### Fixed

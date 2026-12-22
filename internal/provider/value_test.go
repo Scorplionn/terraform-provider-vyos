@@ -15,6 +15,10 @@ func valueOf(ty tftypes.Type, v any) tftypes.Value {
 	if v == nil {
 		return tftypes.NewValue(ty, nil)
 	}
+	// A ready value, such as an unknown one, is taken as it is.
+	if tv, ok := v.(tftypes.Value); ok {
+		return tv
+	}
 	switch {
 	case ty.Equal(tftypes.String):
 		return tftypes.NewValue(ty, v.(string))

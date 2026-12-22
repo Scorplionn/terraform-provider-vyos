@@ -46,9 +46,11 @@ func (r *configTreeResource) checked(ctx context.Context, m configTreeModel, wo 
 	if diags.HasError() {
 		return all, nil, diags
 	}
-	// Without the path, unknown at plan time, the catalog would be asked about wrong relative paths.
+	// Without the path, unknown at validate or plan time, the catalog would be
+	// asked about wrong relative paths, and the spec, which has no path then,
+	// would read as the whole configuration and be refused as such.
 	if m.Path.IsUnknown() {
-		checked(nil, all, &diags)
+		checkedContents(all, &diags)
 		return all, nil, diags
 	}
 	checked(r.router, all, &diags)

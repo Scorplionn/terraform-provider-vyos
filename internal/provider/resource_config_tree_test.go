@@ -1160,6 +1160,32 @@ func TestValidateBeforeTheProviderIsConfigured(t *testing.T) {
 	}
 }
 
+func TestValidateWithAnUnknownPath(t *testing.T) {
+	// A path computed from values known only later - every path at
+	// `validate` of a module whose paths are variables, as with
+	// for_each = var.paths - is unknown, not empty: a subtree resource with
+	// it is not the whole configuration.
+	h := newUnconfigured(t)
+	unknown := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+
+	sub := map[string]any{"path": unknown, "mode": "subtree", "values": map[string]string{"description": "x"}}
+	if v := h.validate(sub); v.Diagnostics.HasError() {
+		t.Errorf("a subtree resource with an unknown path is refused: %v", v.Diagnostics)
+	}
+
+	// What it declares is still checked.
+	broken := map[string]any{"path": unknown, "mode": "subtree", "values": map[string]string{"login": "x", "login user": "y"}}
+	if v := h.validate(broken); !v.Diagnostics.HasError() || !strings.Contains(fmt.Sprint(v.Diagnostics), "contradicts itself") {
+		t.Errorf("ValidateConfig() = %v, want the contradiction refused", v.Diagnostics)
+	}
+
+	// The empty path is still the whole configuration.
+	root := map[string]any{"path": "", "mode": "subtree", "values": map[string]string{"description": "x"}}
+	if v := h.validate(root); !v.Diagnostics.HasError() || !strings.Contains(fmt.Sprint(v.Diagnostics), "cannot be owned in subtree mode") {
+		t.Errorf("ValidateConfig() = %v, want the whole configuration refused", v.Diagnostics)
+	}
+}
+
 // withoutVYOSEnv keeps the provider's environment variables out of a test.
 func withoutVYOSEnv(t *testing.T) {
 	t.Helper()

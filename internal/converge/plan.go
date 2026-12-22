@@ -165,6 +165,16 @@ func Check(s Spec) error {
 	return refused(m)
 }
 
+// CheckContents is Check for a declaration whose path is not known yet (at
+// validate, or a path computed from values known only at apply). What it
+// declares is checked; where it is - and so whether it would own the whole
+// configuration - waits for the path, since an unknown path is not the empty
+// one.
+func CheckContents(s Spec) error {
+	_, err := s.resolve()
+	return err
+}
+
 // Diff says what has to be done so that the router matches the Spec.
 func Diff(s Spec, f Facts, kindOf KindOf) (Plan, error) {
 	m, err := s.resolve()

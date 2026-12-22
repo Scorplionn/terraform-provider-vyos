@@ -499,6 +499,15 @@ func checked(rt *router, spec converge.Spec, diags *diag.Diagnostics) {
 	}
 }
 
+// checkedContents is checked for a resource whose path is not known yet: the
+// spec has no path then, and would read as the whole configuration. Only what
+// holds wherever the resource is gets checked; the rest waits for the path.
+func checkedContents(spec converge.Spec, diags *diag.Diagnostics) {
+	if err := converge.CheckContents(spec); err != nil {
+		diags.AddError("The declaration contradicts itself", err.Error())
+	}
+}
+
 // settled reports the notice, if any, or saves the startup configuration when asked.
 func (r *router) settled(ctx context.Context, notice string, diags *diag.Diagnostics) {
 	if notice != "" {

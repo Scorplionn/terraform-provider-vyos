@@ -136,6 +136,17 @@ func TestResourceEmptyValueIsAFlag(t *testing.T) {
 	}
 }
 
+// The arguments a secret or its traces reach the state through are
+// sensitive: a plan and the CLI output keep their values hidden.
+func TestResourceSensitiveArguments(t *testing.T) {
+	h := newHarness(t, `{"system":{"host-name":"vyos"}}`, nil)
+	for _, attr := range []string{attrSecrets, attrSecretsWO, attrWODigests} {
+		if !h.sch.Attributes[attr].IsSensitive() {
+			t.Errorf("%s is not marked sensitive", attr)
+		}
+	}
+}
+
 // A declaration with the provider not configured yet — tofu validate, or a
 // configure deferred over unknown arguments — waits: no error, and nothing
 // split.

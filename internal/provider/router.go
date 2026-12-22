@@ -73,8 +73,25 @@ func (r *router) lockWrite(ctx context.Context) (func(), error) {
 	}
 }
 
-// read returns what the router has under path.
+// read returns what the router has under path. A change under service https
+// is committed in the background, and until it is done the answer is a diff
+// (converge.ErrUncommitted): that is waited out, as long as a write may take.
 func (r *router) read(ctx context.Context, path []string) (converge.Facts, error) {
+	for start := time.Now(); ; {
+		facts, err := r.readOnce(ctx, path)
+		if !errors.Is(err, converge.ErrUncommitted) {
+			return facts, err
+		}
+		if time.Since(start) >= r.write {
+			return facts, fmt.Errorf("after %s %w; if no commit is running, restart the API service on the router", r.write, err)
+		}
+		if serr := sleep(ctx, r.settleEvery); serr != nil {
+			return facts, err
+		}
+	}
+}
+
+func (r *router) readOnce(ctx context.Context, path []string) (converge.Facts, error) {
 	raw, err := r.api.Show(ctx, path)
 	if errors.Is(err, vyosapi.ErrPathEmpty) {
 		return converge.EmptyFacts(path), nil

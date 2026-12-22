@@ -4,6 +4,7 @@
 package converge
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -154,5 +155,13 @@ func TestParseFactsOfATagNode(t *testing.T) {
 		if _, ok := f.Leaf("interfaces ethernet eth0 description"); !ok {
 			t.Errorf("ParseFacts(%s): the description is not read", raw)
 		}
+	}
+}
+
+// A diff, answered while a commit is running, is not read as configuration.
+func TestParseFactsRefusesADiff(t *testing.T) {
+	_, err := ParseFacts([]string{"service", "https", "allow-client"}, []byte(`{"+address": "10.0.0.1/32"}`), nil)
+	if !errors.Is(err, ErrUncommitted) {
+		t.Errorf("ParseFacts() error = %v, want ErrUncommitted", err)
 	}
 }

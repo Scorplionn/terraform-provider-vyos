@@ -550,6 +550,22 @@ func TestSpecRejected(t *testing.T) {
 	}
 }
 
+// CheckContents is for a spec whose path is not known yet: such a spec has no
+// path, which must not be taken for the whole configuration, while a spec that
+// contradicts itself is wrong wherever it is.
+func TestCheckContents(t *testing.T) {
+	if err := CheckContents(Spec{Mode: Subtree, Values: map[string]string{"description": "x"}}); err != nil {
+		t.Errorf("CheckContents() of a subtree spec without its path = %v, want nil", err)
+	}
+	if err := Check(Spec{Mode: Subtree}); err == nil {
+		t.Errorf("Check() of the whole configuration in subtree mode = nil, want the refusal")
+	}
+	err := CheckContents(Spec{Mode: Subtree, Values: map[string]string{"a": "x", "a b": "y"}})
+	if err == nil || !strings.Contains(err.Error(), "either has a value or children") {
+		t.Errorf("CheckContents() error = %v, want the contradiction", err)
+	}
+}
+
 func TestSpecResolved(t *testing.T) {
 	s := Spec{Mode: Subtree, Path: []string{"interfaces", "ethernet", "eth0"},
 		Values: map[string]string{"description": "uplink"},

@@ -64,3 +64,9 @@ jobs:
           # The passphrase of the signing key: goreleaser's gpg unlocks it
           # with this, headless.
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      # goreleaser leaves the release body empty however the notes file is
+      # fed to it; the body is set here, from the same file.
+      - name: The release body is the version's own section of the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --notes-file .release-notes.md -R "$GITHUB_REPOSITORY"

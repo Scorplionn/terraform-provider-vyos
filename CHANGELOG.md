@@ -4,6 +4,13 @@ All notable changes to the provider are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-22
+
+### Fixed
+
+- The release page carries the version's own section of the changelog; the bodies of 0.1.0, 0.1.1 and 0.1.2 were empty. The release workflow sets the body now, and the three releases were filled in.
+- A `subtree` resource whose `path` is not known yet no longer fails `tofu validate` and plan with "the whole configuration cannot be owned in subtree mode". An unknown path was taken for the empty one, which is the whole configuration; every path is unknown at `validate` of a module whose paths are variables (`for_each = var.paths`). What such a resource declares is still checked, and the empty path is still refused in subtree mode. Found in 0.1.2.
+
 ## [0.1.2] - 2026-12-21
 
 ### Fixed

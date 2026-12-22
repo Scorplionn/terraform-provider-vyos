@@ -360,6 +360,12 @@ func (r *Router) retrieve(w http.ResponseWriter, req *http.Request) {
 		_, _ = io.WriteString(w, `{"success":false,"error":"Configuration under specified path is empty"}`)
 		return
 	}
+	// As VyOS does: a tag node is answered under its own name.
+	if r.kind != nil && len(op.Path) > 0 {
+		if kind, ok := r.kind(op.Path); ok && kind == catalog.KindTag {
+			node = map[string]any{op.Path[len(op.Path)-1]: node}
+		}
+	}
 	out, _ := json.Marshal(node)
 	_, _ = fmt.Fprintf(w, `{"success":true,"data":%s}`, out)
 }

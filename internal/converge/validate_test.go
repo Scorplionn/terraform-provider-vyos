@@ -142,3 +142,17 @@ func TestDiffWithCatalog(t *testing.T) {
 		t.Errorf("commands = %v, want %v: one value in values owns the node's values as a set of one", got, w)
 	}
 }
+
+// The router answers a tag node under its own name.
+func TestParseFactsOfATagNode(t *testing.T) {
+	kindOf := TreeKindOf(mustTree(t))
+	for _, raw := range []string{`{"ethernet": {"eth0": {"description": "x"}}}`, `{"eth0": {"description": "x"}}`} {
+		f, err := ParseFacts([]string{"interfaces", "ethernet"}, []byte(raw), kindOf)
+		if err != nil {
+			t.Fatalf("ParseFacts(%s) error: %v", raw, err)
+		}
+		if _, ok := f.Leaf("interfaces ethernet eth0 description"); !ok {
+			t.Errorf("ParseFacts(%s): the description is not read", raw)
+		}
+	}
+}

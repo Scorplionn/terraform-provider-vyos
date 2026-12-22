@@ -4,6 +4,12 @@ All notable changes to the provider are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.6] - 2026-12-22
+
+### Fixed
+
+- A resource whose `path` is a tag node, such as `system login user`, `vpn ipsec ike-group` or `interfaces virtual-ethernet`, reads the router's answer. The router puts the content under the node's own name, and that was read as one more level: nothing declared was found ("the router still differs … delete … user user (not declared)"), a write-only secret under it was reported as not held, and in `subtree` mode entries to remove were not seen. With the answer read, `subtree` removes what is not declared under such a path, as it says. Found in 0.1.5.
+
 ## [0.1.5] - 2026-12-22
 
 ### Fixed

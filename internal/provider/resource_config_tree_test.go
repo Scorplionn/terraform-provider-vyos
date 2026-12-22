@@ -596,6 +596,38 @@ func TestResourceWriteOnlySecrets(t *testing.T) {
 	}
 }
 
+func TestResourceSubtreeKeepsItsSecretAndEmptyFlags(t *testing.T) {
+	h := newHarness(t, `{"system":{}}`, nil)
+	args := map[string]any{
+		"path":        "system",
+		"mode":        "subtree",
+		"flags":       []string{},
+		"secrets_wo":  map[string]string{"host-name": "one-secret"},
+		attrWOVersion: "1",
+	}
+	created := h.create(args)
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	if modelOf(t, h.ctx, created.State).Flags.IsNull() {
+		t.Error("flags = [] became null in the state")
+	}
+
+	// A change that sends no secret leaves the secret where it is.
+	args["values"] = map[string]string{"domain-name": "example.net"}
+	before := len(h.fr.Commands())
+	upd := h.update(args, created.State)
+	if upd.Diagnostics.HasError() {
+		t.Fatalf("Update(): %v", upd.Diagnostics)
+	}
+	if sent := h.fr.Commands()[before:]; !slices.Equal(sent, []string{"set system domain-name example.net"}) {
+		t.Errorf("the router got %v, want the name alone", sent)
+	}
+	if f := strSet(modelOf(t, h.ctx, upd.State).Foreign); len(f) != 0 {
+		t.Errorf("foreign = %v, want none", f)
+	}
+}
+
 // changedOnRouter checks the changed-secret plan error and the way out it names.
 func changedOnRouter(t *testing.T, diags diag.Diagnostics, paths ...string) {
 	t.Helper()

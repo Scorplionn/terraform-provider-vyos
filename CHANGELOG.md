@@ -4,6 +4,8 @@ All notable changes to the provider are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-22
+
 ### Fixed
 
 - The release page carries the version's own section of the changelog; the bodies of 0.1.0, 0.1.1 and 0.1.2 were empty. The release workflow sets the body now, and the three releases were filled in.

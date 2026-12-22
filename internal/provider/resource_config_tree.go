@@ -179,10 +179,12 @@ func configTreeSchema() schema.Schema {
 			},
 			attrWODigests: schema.MapAttribute{
 				Computed:    true,
+				Sensitive:   true,
 				ElementType: types.StringType,
 				MarkdownDescription: relative + "For every node `secrets_wo` set, a digest of what the router came to hold under it, which is not the value: " +
 					"the value is in no state. Every plan checks the router against these digests, and fails when a write-only secret was changed " +
-					"on the router, naming the nodes. To have the secrets sent again, change `secrets_wo_version`.",
+					"on the router, naming the nodes. To have the secrets sent again, change `secrets_wo_version`. " +
+					"The digests are marked sensitive: a salted hash still lets a weak password be told apart by brute force.",
 			},
 			attrIgnoreKeys: schema.SetAttribute{
 				Optional:    true,

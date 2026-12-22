@@ -4,6 +4,12 @@ All notable changes to the provider are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.8] - 2026-12-22
+
+### Security
+
+- `secrets_wo_digests` is marked sensitive. The digests are salted hashes of what the router holds of a `secrets_wo` value — as the hash of a password — and a plan printed them: no open password is there, but a weak password can be told apart from such a hash by brute force. The plan and the CLI output now show `(sensitive value)` in their place.
+
 ## [0.1.7] - 2026-12-22
 
 ### Fixed

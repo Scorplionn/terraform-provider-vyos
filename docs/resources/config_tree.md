@@ -248,7 +248,7 @@ The ID `root` is the resource about the whole configuration, whose path is the e
 
 - `foreign` (Set of String) Paths are relative to `path` and written the way the CLI shows them. What the router has under `path` that this resource does not declare and does not ignore. `subtree` mode removes it at the next apply. `declared` mode leaves it and reports nothing.
 - `id` (String) The path, or `root` for the whole configuration.
-- `secrets_wo_digests` (Map of String) Paths are relative to `path` and written the way the CLI shows them. For every node `secrets_wo` set, a digest of what the router came to hold under it, which is not the value: the value is in no state. Every plan checks the router against these digests, and fails when a write-only secret was changed on the router, naming the nodes. To have the secrets sent again, change `secrets_wo_version`.
+- `secrets_wo_digests` (Map of String, Sensitive) Paths are relative to `path` and written the way the CLI shows them. For every node `secrets_wo` set, a digest of what the router came to hold under it, which is not the value: the value is in no state. Every plan checks the router against these digests, and fails when a write-only secret was changed on the router, naming the nodes. To have the secrets sent again, change `secrets_wo_version`. The digests are marked sensitive: a salted hash still lets a weak password be told apart by brute force.
 - `secrets_wo_keys` (Set of String) Paths are relative to `path` and written the way the CLI shows them. The nodes that `secrets_wo` set, by path. The values are kept nowhere, not in the state; the paths are, and are what the resource takes away when it is destroyed, or when the secrets are sent again without one of them.
 
 

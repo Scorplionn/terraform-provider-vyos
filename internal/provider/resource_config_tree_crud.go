@@ -205,6 +205,8 @@ func (r *configTreeResource) Read(ctx context.Context, req resource.ReadRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// The nodes the secrets were set at are the resource's, not foreign.
+	spec.WriteOnly = knownStrings(state.SecretsWOKeys)
 	facts, err := r.router.readSteadily(ctx, spec.Path)
 	if err != nil {
 		resp.Diagnostics.AddError("Cannot read the router's configuration", err.Error())
@@ -550,7 +552,9 @@ func (r *configTreeResource) observed(ctx context.Context, m configTreeModel, sp
 			secret[k] = v
 		}
 	}
-	var flags []string
+	// Empty, not nil: a nil slice makes a null set, and `flags = []` in the
+	// configuration must stay an empty set.
+	flags := []string{}
 	for f := range o.Flags {
 		flags = append(flags, f)
 	}

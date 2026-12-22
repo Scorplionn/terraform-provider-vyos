@@ -4,6 +4,13 @@ All notable changes to the provider are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-12-22
+
+### Fixed
+
+- A `subtree` resource no longer takes a write-only secret for a node that is not declared. A secret the router keeps where it was set (a WireGuard private key, an IPsec pre-shared key, an API key) was deleted and set again in one commit while it was being sent, so the write never converged ("the router still differs after 2 attempts: delete … (not declared)"), and an update that did not send it, `secrets_wo_version` unchanged, would have deleted it. Found in 0.1.4.
+- `flags = []` no longer fails the apply with "Provider produced inconsistent result after apply": the state turned the empty set into null. Found in 0.1.4.
+
 ## [0.1.4] - 2026-12-22
 
 ### Fixed

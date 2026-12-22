@@ -525,6 +525,32 @@ func TestObserve(t *testing.T) {
 	}
 }
 
+// A secret the router keeps where it was set is not foreign in subtree mode:
+// it would be deleted by every update that does not send it again.
+func TestSubtreeKeepsAWriteOnlySecret(t *testing.T) {
+	s := Spec{
+		Mode:      Subtree,
+		Path:      []string{"interfaces", "wireguard", "wg1"},
+		Values:    map[string]string{"port": "51820"},
+		WriteOnly: []string{"private-key"},
+	}
+	f := factsOf(t, "interfaces wireguard wg1", `{"port": "51820", "private-key": "k"}`, nil)
+	plan, err := Diff(s, f, nil)
+	if err != nil {
+		t.Fatalf("Diff() error: %v", err)
+	}
+	if !plan.Empty() {
+		t.Errorf("Diff() = %v, want nothing to do", plan.Operations())
+	}
+	o, err := Observe(s, f, nil)
+	if err != nil {
+		t.Fatalf("Observe() error: %v", err)
+	}
+	if len(o.Foreign) != 0 {
+		t.Errorf("Foreign = %v, want none", o.Foreign)
+	}
+}
+
 func TestSpecRejected(t *testing.T) {
 	tests := []struct {
 		name string

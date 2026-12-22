@@ -549,7 +549,9 @@ func (m *managed) foreign(f Facts, declared []string) []string {
 	// What the router made of the write-only secrets is not foreign.
 	made := m.rewritten(f, declared, m.secrets())
 	for k, v := range f.leaves {
-		if underAny(k, made) {
+		// A secret the router keeps where it was set is declared, though its
+		// value is compared with nothing.
+		if underAny(k, made) || contains(m.wo, k) {
 			continue
 		}
 		if _, mine := m.values[k]; mine {
@@ -564,7 +566,7 @@ func (m *managed) foreign(f Facts, declared []string) []string {
 		out = append(out, k)
 	}
 	for k := range f.multis {
-		if _, mine := m.lists[k]; !mine {
+		if _, mine := m.lists[k]; !mine && !contains(m.wo, k) {
 			out = append(out, k)
 		}
 	}

@@ -38,7 +38,9 @@ func EmptyFacts(prefix []string) Facts {
 }
 
 // ParseFacts reads the answer to showConfig for prefix: the node's content
-// without the prefix itself.
+// without the prefix itself. For a tag node, such as "system login user",
+// the router answers with the content under the node's own name,
+// {"user": {...}}; that wrapper is taken off.
 func ParseFacts(prefix []string, raw json.RawMessage, kindOf KindOf) (Facts, error) {
 	f := EmptyFacts(prefix)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
@@ -52,10 +54,28 @@ func ParseFacts(prefix []string, raw json.RawMessage, kindOf KindOf) (Facts, err
 		return f, fmt.Errorf("configuration under %q is %s, not a node that has children",
 			catalog.JoinPath(prefix), describe(root))
 	}
+	root = unwrapTag(f.prefix, root, kindOf)
 	if err := f.walk(root, f.prefix, kindOf); err != nil {
 		return f, err
 	}
 	return f, nil
+}
+
+// unwrapTag returns the content of a tag node answered under its own name.
+// Only the catalog can tell a tag node, so without it the answer is taken as is.
+func unwrapTag(prefix []string, root any, kindOf KindOf) any {
+	if kindOf == nil || len(prefix) == 0 {
+		return root
+	}
+	if kind, ok := kindOf(prefix); !ok || kind != catalog.KindTag {
+		return root
+	}
+	if m, ok := root.(map[string]any); ok && len(m) == 1 {
+		if content, ok := m[prefix[len(prefix)-1]].(map[string]any); ok {
+			return content
+		}
+	}
+	return root
 }
 
 func describe(node any) string {

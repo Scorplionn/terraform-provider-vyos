@@ -201,7 +201,9 @@ func configTreeSchema() schema.Schema {
 				MarkdownDescription: relative + "What the router has under `path` that this resource does not declare and does not ignore. " +
 					"`subtree` mode removes it: the refresh writes it here, the plan shows it as a change, and the next apply removes it. " +
 					"`declared` mode leaves it and reports nothing. The names are paths, and one can be a secret of its own, " +
-					"as the community of an SNMP server: the plan and the state show it.",
+					"as the community of an SNMP server: such a name is shown as `(sensitive value N)`, one number per name, " +
+					"in `foreign`, in warnings and in errors. The list of the nodes the provider takes for secrets is its own; " +
+					"a secret declared in `values`, `lists` or `declaration` is shown as what it is.",
 			},
 		},
 	}

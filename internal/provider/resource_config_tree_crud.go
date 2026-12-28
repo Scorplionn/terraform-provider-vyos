@@ -113,7 +113,8 @@ func (r *configTreeResource) Create(ctx context.Context, req resource.CreateRequ
 			resp.Diagnostics.AddError("Configuration is already there", fmt.Sprintf(
 				"The router has the following under %s, which this resource does not declare. Creating it in subtree mode would remove it. "+
 					"Import the resource first to see the whole change in the plan:\n\n  terraform import vyos_config_tree.<name> %s\n\n  %s",
-				describePath(spec.Path), idFor(spec.Path), strings.Join(foreign, "\n  ")))
+				describePath(spec.Path), idFor(spec.Path),
+				strings.Join(vyossecret.HideNames(catalog.JoinPath(spec.Path), foreign), "\n  ")))
 			return
 		}
 	}
@@ -121,7 +122,7 @@ func (r *configTreeResource) Create(ctx context.Context, req resource.CreateRequ
 	secret := newSecrets(once)
 	facts, notice, err := r.router.run(ctx, spec.Path, func(f converge.Facts) (converge.Plan, error) {
 		return converge.Diff(spec, f, r.router.kindOf)
-	}, secret)
+	}, secret, hiddenPaths(spec.Path, config))
 	if err != nil {
 		summary, detail := writeFailed(err)
 		resp.Diagnostics.AddError(summary, detail)
@@ -192,8 +193,10 @@ func (r *configTreeResource) Read(ctx context.Context, req resource.ReadRequest,
 		}
 		resp.Diagnostics.Append(resp.State.Set(ctx, adopted)...)
 		resp.Diagnostics.AddWarning("Imported as the router has it",
-			"The state now holds everything under the path as the router has it, in declared mode, and without secrets being told apart. "+
-				"Copy what the resource should own into the configuration, move secrets to secrets or secrets_wo, "+
+			"The state now holds everything under the path as the router has it, in declared mode. "+
+				"The values the router holds where a secret belongs, as the key of an API key or the hash of a password, are not in it: "+
+				"their paths are in secrets_wo_keys, and a digest of what the router holds, in secrets_wo_digests, as if they had been sent. "+
+				"Copy what the resource should own into the configuration, name the secrets in secrets_wo or secrets, "+
 				"and leave out what other resources own. The next plan shows exactly what that changes.")
 		return
 	}
@@ -369,13 +372,21 @@ func (r *configTreeResource) warnOfNewForeign(ctx context.Context, plan, state, 
 	}
 	// The nodes the secrets were set at are the old description's too.
 	before.WriteOnly = knownStrings(state.SecretsWOKeys)
-	extra, err := converge.Unshown(before, spec, knownStrings(state.Foreign), facts, r.router.kindOf)
+	// The state's foreign holds hidden names, and Unshown compares nodes by
+	// name: what is really foreign under the old description is observed
+	// again, by the same facts.
+	held, err := converge.Observe(before, facts, r.router.kindOf)
+	if err != nil {
+		return
+	}
+	extra, err := converge.Unshown(before, spec, held.Foreign, facts, r.router.kindOf)
 	if err != nil {
 		return
 	}
 	if len(extra) == 0 {
 		return
 	}
+	extra = vyossecret.HideNames(catalog.JoinPath(spec.Path), extra)
 	resp.Diagnostics.AddWarning(
 		fmt.Sprintf("Applying this plan removes configuration the plan does not show: %s", named(extra)),
 		fmt.Sprintf("The description of the resource about %s has changed, and what is foreign under it is measured against the new one now: "+
@@ -413,7 +424,7 @@ func (r *configTreeResource) planSecrets(ctx context.Context, plan *configTreeMo
 	if config.SecretsWO.IsUnknown() {
 		if !versionChanged && read && len(digests) > 0 {
 			if gone := drifted(base, digests, facts); len(gone) > 0 {
-				secretChanged(&resp.Diagnostics, gone)
+				secretChanged(&resp.Diagnostics, vyossecret.HideNames(catalog.JoinPath(base), gone))
 			}
 		}
 		return
@@ -460,7 +471,7 @@ func (r *configTreeResource) planSecrets(ctx context.Context, plan *configTreeMo
 		}
 		if len(kept) > 0 && read {
 			if gone := drifted(base, kept, facts); len(gone) > 0 {
-				secretChanged(&resp.Diagnostics, gone)
+				secretChanged(&resp.Diagnostics, vyossecret.HideNames(catalog.JoinPath(base), gone))
 				return
 			}
 		}
@@ -504,6 +515,7 @@ func (r *configTreeResource) planSecrets(ctx context.Context, plan *configTreeMo
 		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 	}
 	if len(anew) > 0 {
+		anew = vyossecret.HideNames(catalog.JoinPath(base), anew)
 		resp.Diagnostics.AddWarning(
 			fmt.Sprintf("Write-only secrets under %s will be set anew: %s", describePath(base), named(anew)),
 			fmt.Sprintf("The router holds what these write-only secrets held when they were last sent, and secrets_wo names other values now: "+
@@ -511,6 +523,7 @@ func (r *configTreeResource) planSecrets(ctx context.Context, plan *configTreeMo
 				strings.Join(anew, "\n  ")))
 	}
 	if len(onRouter) > 0 {
+		onRouter = vyossecret.HideNames(catalog.JoinPath(base), onRouter)
 		resp.Diagnostics.AddWarning(
 			fmt.Sprintf("Write-only secrets under %s were changed on the router and will be set again: %s", describePath(base), named(onRouter)),
 			fmt.Sprintf("Under these nodes the router holds something else than what this resource last set, or nothing at all. "+
@@ -569,6 +582,7 @@ func (r *configTreeResource) warnForeignUnder(ctx context.Context, req resource.
 	if len(foreign) == 0 {
 		return
 	}
+	foreign = vyossecret.HideNames(catalog.JoinPath(spec.Path), foreign)
 	resp.Diagnostics.AddWarning(
 		fmt.Sprintf("%s already has configuration that is not declared: %s", idFor(spec.Path), named(foreign)),
 		fmt.Sprintf("The router has the following under %s, which this resource does not declare. "+
@@ -654,7 +668,7 @@ func (r *configTreeResource) Update(ctx context.Context, req resource.UpdateRequ
 
 	facts, notice, err := r.router.run(ctx, spec.Path, func(f converge.Facts) (converge.Plan, error) {
 		return converge.Update(before, spec, f, r.router.kindOf)
-	}, secret)
+	}, secret, hiddenPaths(spec.Path, config))
 	if err != nil {
 		summary, detail := writeFailed(err)
 		resp.Diagnostics.AddError(summary, detail)
@@ -695,6 +709,21 @@ func dueSecrets(base []string, once []vyosapi.Operation, digests map[string]stri
 		}
 	}
 	return out
+}
+
+// hiddenPaths is the absolute paths whose commands carry a secret: those
+// declared in secrets, and the write-only ones. Their values are not shown
+// in the log or in an error.
+func hiddenPaths(base []string, config configTreeModel) map[string]bool {
+	hidden := map[string]bool{}
+	for _, m := range []types.Map{config.Secrets, config.SecretsWO} {
+		for k := range knownStringMap(m) {
+			if parts, err := catalog.SplitPath(k); err == nil {
+				hidden[catalog.JoinPath(append(append([]string{}, base...), parts...))] = true
+			}
+		}
+	}
+	return hidden
 }
 
 // woPaths are the paths of the write-only secrets, sorted.
@@ -761,7 +790,7 @@ func (r *configTreeResource) Delete(ctx context.Context, req resource.DeleteRequ
 
 	_, notice, err := r.router.run(ctx, spec.Path, func(f converge.Facts) (converge.Plan, error) {
 		return converge.Removal(spec, f, r.router.kindOf)
-	}, nil)
+	}, nil, nil)
 	if err != nil {
 		summary, detail := writeFailed(err)
 		resp.Diagnostics.AddError(summary, detail)
@@ -839,14 +868,21 @@ func (r *configTreeResource) unchecked(ctx context.Context, base []string, wo *s
 	if wo == nil {
 		return
 	}
-	var said []string
+	var rel, said []string
 	for _, v := range wo.held {
 		if v.State == vyossecret.Unchecked {
-			said = append(said, relativePath(base, v.Path)+": "+v.Note)
+			p := relativePath(base, v.Path)
+			rel = append(rel, p)
+			said = append(said, p+": "+v.Note)
 		}
 	}
-	if len(said) == 0 {
+	if len(rel) == 0 {
 		return
+	}
+	// A node's name that is a secret itself is shown numbered.
+	shown := vyossecret.HideNames(catalog.JoinPath(base), rel)
+	for i, p := range rel {
+		said[i] = strings.Replace(said[i], p+": ", shown[i]+": ", 1)
 	}
 	tflog.Warn(ctx, "a write-only secret is not checked against the router", map[string]any{"nodes": said})
 	diags.AddWarning("A write-only secret is not checked against the router", fmt.Sprintf(
@@ -922,7 +958,10 @@ func (r *configTreeResource) observed(ctx context.Context, m configTreeModel, sp
 		out.Declaration, d = r.observedDeclaration(ctx, m.Declaration, spec.Path, o)
 		diags.Append(d...)
 	}
-	out.Foreign, d = types.SetValueFrom(ctx, types.StringType, append([]string{}, o.Foreign...))
+	// The names of the nodes that are secrets themselves, as an SNMP
+	// community, are not shown: they are numbered instead.
+	out.Foreign, d = types.SetValueFrom(ctx, types.StringType,
+		vyossecret.HideNames(catalog.JoinPath(spec.Path), append([]string{}, o.Foreign...)))
 	diags.Append(d...)
 	out.SecretsWO = types.MapNull(types.StringType)
 	return out, diags
@@ -981,9 +1020,19 @@ func (r *configTreeResource) observedDeclaration(ctx context.Context, m types.Ma
 func adoptedModel(ctx context.Context, p []string, f converge.Facts, kindOf converge.KindOf) (configTreeModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	values, lists := map[string]string{}, map[string][]string{}
-	var flags []string
-	f.EachLeaf(func(k, v string) { values[relativePath(p, k)] = v })
+	// The leaves that hold secrets are imported as write-only ones: their
+	// paths are recorded, with a digest of what the router holds, and the
+	// values are kept nowhere.
+	wo := map[string]string{}
+	f.EachLeaf(func(k, v string) {
+		if vyossecret.IsSecret(k) {
+			wo[relativePath(p, k)] = v
+			return
+		}
+		values[relativePath(p, k)] = v
+	})
 	f.EachMulti(func(k string, vs []string) { lists[relativePath(p, k)] = vs })
+	var flags []string
 	tags := map[string]bool{}
 	f.EachObject(func(k string, keys []string) {
 		if converge.ListIsTag(k, f, kindOf) {
@@ -1018,10 +1067,19 @@ func adoptedModel(ctx context.Context, p []string, f converge.Facts, kindOf conv
 		IgnoreKeys:       types.SetNull(types.StringType),
 	}
 	var d diag.Diagnostics
-	// A write-only secret has nothing on the router to read; none is recorded.
-	m.SecretsWOKeys, d = types.SetValueFrom(ctx, types.StringType, []string{})
+	// The secrets are recorded as if they had been sent: their paths are
+	// kept, and a digest of what the router holds, so that every later plan
+	// tells whether the router still holds them.
+	woKeys := make([]string, 0, len(wo))
+	digests := map[string]string{}
+	for rel, v := range wo {
+		woKeys = append(woKeys, rel)
+		digests[rel] = vyossecret.Digest(v)
+	}
+	sort.Strings(woKeys)
+	m.SecretsWOKeys, d = types.SetValueFrom(ctx, types.StringType, woKeys)
 	diags.Append(d...)
-	m.SecretsWODigests, d = types.MapValueFrom(ctx, types.StringType, map[string]string{})
+	m.SecretsWODigests, d = types.MapValueFrom(ctx, types.StringType, digests)
 	diags.Append(d...)
 	if len(values) > 0 {
 		m.Values, d = types.MapValueFrom(ctx, types.StringType, values)

@@ -139,6 +139,9 @@ type NotConvergedError struct {
 	Deferred bool
 	// Secrets are the write-only secrets the router holds nothing of after every attempt.
 	Secrets []vyossecret.Verdict
+	// hidden are the paths whose commands carry a secret; their values are
+	// not in the text.
+	hidden map[string]bool
 }
 
 func (e *NotConvergedError) Error() string {
@@ -150,7 +153,7 @@ func (e *NotConvergedError) Error() string {
 		}
 	} else {
 		s = fmt.Sprintf("the router still differs after %d attempts:\n  %s",
-			e.Attempts, strings.Join(e.Plan.Explain(), "\n  "))
+			e.Attempts, strings.Join(shownPlan(e.Plan, e.hidden), "\n  "))
 		for _, v := range e.Secrets {
 			s += fmt.Sprintf("\n  the router holds nothing of the write-only secret sent to %s", v.Path)
 		}
@@ -162,6 +165,32 @@ func (e *NotConvergedError) Error() string {
 			"without an API key. The router's log (show log) says why."
 	}
 	return s
+}
+
+// shownPlan is what a still-differing plan may say to people: the values of
+// secrets are not in it, and the names that are secrets themselves are
+// numbered.
+func shownPlan(p converge.Plan, hidden map[string]bool) []string {
+	out := make([]string, 0, len(p.Deletes)+len(p.Sets)+len(p.Notes))
+	shown := func(c converge.Change) string {
+		line := vyossecret.HideNames("", []string{catalog.JoinPath(c.Operation.Path)})[0]
+		text := strings.Join(append([]string{c.Operation.Op}, strings.Fields(line)...), " ")
+		if c.Operation.Value != "" {
+			if hidden[catalog.JoinPath(c.Operation.Path)] || vyossecret.IsSecret(catalog.JoinPath(c.Operation.Path)) {
+				text += " (sensitive value)"
+			} else {
+				text += " " + c.Operation.Value
+			}
+		}
+		return fmt.Sprintf("%s (%s)", text, c.Reason)
+	}
+	for _, c := range p.Deletes {
+		out = append(out, shown(c))
+	}
+	for _, c := range p.Sets {
+		out = append(out, shown(c))
+	}
+	return append(out, p.Notes...)
 }
 
 // The notice of a change that could not be read back; see keyTaken.
@@ -177,9 +206,12 @@ const (
 // run brings the router to what planOf asks for, re-reading and re-planning
 // before every attempt so a lost or interrupted commit is never repeated
 // blindly. wo are write-only secret commands, sent with the first plan;
-// nil sends none. After their commit wo.held says what the router holds:
-// another value is an error, nothing means a lost commit and a resend.
-func (r *router) run(ctx context.Context, path []string, planOf func(converge.Facts) (converge.Plan, error), wo *secrets) (converge.Facts, string, error) {
+// nil sends none. hidden are the absolute paths whose commands carry a
+// secret declared in secrets or secrets_wo: their values, and the names of
+// the nodes that are secrets themselves, are not shown in the log or in the
+// error. After their commit wo.held says what the router holds: another
+// value is an error, nothing means a lost commit and a resend.
+func (r *router) run(ctx context.Context, path []string, planOf func(converge.Facts) (converge.Plan, error), wo *secrets, hidden map[string]bool) (converge.Facts, string, error) {
 	const none = ""
 	facts, err := r.readSteadily(ctx, path)
 	if err != nil {
@@ -206,7 +238,7 @@ func (r *router) run(ctx context.Context, path []string, planOf func(converge.Fa
 			}
 		}
 		if attempt == maxAttempts {
-			return facts, none, &NotConvergedError{Attempts: attempt - 1, Plan: plan, Deferred: deferred, Secrets: wo.lost()}
+			return facts, none, &NotConvergedError{Attempts: attempt - 1, Plan: plan, Deferred: deferred, Secrets: wo.lost(), hidden: hidden}
 		}
 		ops := plan.Operations()
 		withSecrets := 0
@@ -221,7 +253,7 @@ func (r *router) run(ctx context.Context, path []string, planOf func(converge.Fa
 		if err := r.keyVisible(ctx); err != nil {
 			return facts, none, err
 		}
-		tflog.Info(ctx, "sending configuration to the router", sent(attempt, plan, withSecrets))
+		tflog.Info(ctx, "sending configuration to the router", sent(attempt, plan, withSecrets, hidden))
 
 		data, err := r.api.Configure(ctx, ops)
 		switch {
@@ -253,9 +285,10 @@ func (r *router) run(ctx context.Context, path []string, planOf func(converge.Fa
 	}
 }
 
-// sent is the log entry for a write; secret values never appear in it.
-func sent(attempt int, plan converge.Plan, secrets int) map[string]any {
-	return map[string]any{"attempt": attempt, "commands": explain(plan.Operations()), "write-only secrets": secrets}
+// sent is the log entry for a write; secret values never appear in it, and
+// neither do the names of the nodes that are secrets themselves.
+func sent(attempt int, plan converge.Plan, secrets int, hidden map[string]bool) map[string]any {
+	return map[string]any{"attempt": attempt, "commands": explain(plan.Operations(), hidden), "write-only secrets": secrets}
 }
 
 // secrets are the write-only values one write sends and what the router holds of them.
@@ -391,12 +424,20 @@ func (r *router) keyTaken(facts converge.Facts, ops []vyosapi.Operation) (taken 
 	return false, node
 }
 
-func explain(ops []vyosapi.Operation) []string {
+// explain names the commands: a value the path is declared a secret by, or
+// whose node holds one wherever it is, is shown as (sensitive value), and a
+// name that is a secret itself is numbered.
+func explain(ops []vyosapi.Operation, hidden map[string]bool) []string {
 	out := make([]string, len(ops))
 	for i, op := range ops {
-		parts := append([]string{op.Op}, op.Path...)
+		shown := vyossecret.HideNames("", []string{catalog.JoinPath(op.Path)})[0]
+		parts := append([]string{op.Op}, strings.Fields(shown)...)
 		if op.Value != "" {
-			parts = append(parts, op.Value)
+			if hidden[catalog.JoinPath(op.Path)] || vyossecret.IsSecret(catalog.JoinPath(op.Path)) {
+				parts = append(parts, "(sensitive value)")
+			} else {
+				parts = append(parts, op.Value)
+			}
 		}
 		out[i] = strings.Join(parts, " ")
 	}

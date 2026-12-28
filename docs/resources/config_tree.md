@@ -122,7 +122,7 @@ resource "vyos_config_tree" "vpn" {
 
 A plan that changes the description of an existing subtree resource — the declaration, `ignore_keys`, or the mode — warns when the change makes more configuration foreign, naming the nodes: the apply removes it, and the plan does not show the removal. A line taken out of `ignore_keys` shows itself in the plan, and what it brings down does not; the warning is where that is said. What the state already holds as `foreign` goes as the plan shows it.
 
-`foreign` holds paths, and a path can be a secret of its own, as the community of an SNMP server is the name of a node under `service snmp community`: the plan and the state show it.
+`foreign` holds paths, and a path can be a secret of its own, as the community of an SNMP server is the name of a node under `service snmp community`: such a name is shown as `(sensitive value N)`, one number per name, in `foreign`, in warnings and in errors.
 
 ### Secrets
 
@@ -233,6 +233,10 @@ The earlier provider's `vyos_config_block_tree` and `vyos_config` are accepted; 
 
 A resource is imported by its path. The state then holds everything the router has under the path, as the router has it: copy what the resource should own into the configuration, and the next plan shows what that changes. The router has to have configuration under the path: an ID the router has nothing under is refused.
 
+The leaves that hold secrets — the key of an API key, a pre-shared key, the hash of a password — are imported as write-only ones: their paths are in `secrets_wo_keys`, a digest of what the router holds is in `secrets_wo_digests`, and their values are in neither the plan nor the state. Name them in `secrets_wo` (the value the router is to hold, which it keeps as it was sent or rewrites when it commits) or in `secrets` (a value that is all right to keep in the state), and nothing is sent where the router already holds what is named. A secret that stays un-named goes off the router when the secrets are next sent, and all of them go with the resource when it is destroyed.
+
+The name of an SNMP community is a secret of its own: in `foreign`, in warnings and in errors it is shown as `(sensitive value N)`, one number per name. What the provider takes for a secret is its own list of the nodes; a secret declared in `values`, `lists` or `declaration` is shown as what it is, and a community imported together with its tag node is one of the tag node's values in `lists` — it is seen there, as are the keys of WEP, which a node with several values holds.
+
 ```
 terraform import vyos_config_tree.system system
 ```
@@ -262,7 +266,7 @@ The ID `root` is the resource about the whole configuration, whose path is the e
 
 ### Read-Only
 
-- `foreign` (Set of String) Paths are relative to `path` and written the way the CLI shows them. What the router has under `path` that this resource does not declare and does not ignore. `subtree` mode removes it: the refresh writes it here, the plan shows it as a change, and the next apply removes it. `declared` mode leaves it and reports nothing. The names are paths, and one can be a secret of its own, as the community of an SNMP server: the plan and the state show it.
+- `foreign` (Set of String) Paths are relative to `path` and written the way the CLI shows them. What the router has under `path` that this resource does not declare and does not ignore. `subtree` mode removes it: the refresh writes it here, the plan shows it as a change, and the next apply removes it. `declared` mode leaves it and reports nothing. The names are paths, and one can be a secret of its own, as the community of an SNMP server: such a name is shown as `(sensitive value N)`, one number per name, in `foreign`, in warnings and in errors. The list of the nodes the provider takes for secrets is its own; a secret declared in `values`, `lists` or `declaration` is shown as what it is.
 - `id` (String) The path, or `root` for the whole configuration.
 - `secrets_wo_digests` (Map of String, Sensitive) Paths are relative to `path` and written the way the CLI shows them. For every node `secrets_wo` set, a digest of what the router came to hold under it, which is not the value: the value is in no state. Every plan compares the router with these digests: what the router does not hold as it did is sent again, and what changed on the router is said in a warning, naming the nodes. In a plan that changes anything, the digests are shown as known after apply, for the apply decides them. The digests are marked sensitive: a salted hash still lets a weak password be told apart by brute force. Sensitive hides them from the plan and the CLI output; the state still holds them — restrict who can read it.
 - `secrets_wo_keys` (Set of String) Paths are relative to `path` and written the way the CLI shows them. The nodes that `secrets_wo` set, by path. The values are kept nowhere, not in the state; the paths are, and are what the resource takes away when it is destroyed, or at the next apply after `secrets_wo` no longer names one of them. The plan writes them as the configuration has them: a key added or taken out is a change of its own there.

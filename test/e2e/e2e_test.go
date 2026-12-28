@@ -748,6 +748,127 @@ func checkDestroy(t *testing.T) func(*terraform.State) error {
 	}
 }
 
+// noLeakInPlan fails when the plan holds the value where the planned values
+// and the changes are; the configuration of a resource is the user's own
+// file, and is not checked.
+type noLeakInPlan struct{ value string }
+
+func (c noLeakInPlan) CheckPlan(ctx context.Context, req plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	parts := []any{req.Plan.PlannedValues, req.Plan.OutputChanges}
+	for _, rc := range req.Plan.ResourceChanges {
+		parts = append(parts, rc.Change)
+	}
+	for _, part := range parts {
+		raw, err := json.Marshal(part)
+		if err != nil {
+			resp.Error = err
+			return
+		}
+		if strings.Contains(string(raw), c.value) {
+			resp.Error = fmt.Errorf("the plan holds %q", c.value)
+			return
+		}
+	}
+}
+
+// TestE2EImportsSecrets imports a resource over the API key the fake
+// authenticates with: the value is in no plan and in no state, a secrets_wo
+// naming the same value needs no version, and the plan after the apply is
+// empty.
+func TestE2EImportsSecrets(t *testing.T) {
+	t.Setenv("TF_ACC", "1")
+	t.Setenv("TF_ACC_TERRAFORM_PATH", openTofu(t))
+	t.Setenv("TF_ACC_PROVIDER_HOST", "registry.opentofu.org")
+	t.Setenv("TF_ACC_PROVIDER_NAMESPACE", "Scorplionn")
+	const leakKey = "leak-me-not"
+	fr, _ = fakerouter.New(fakerouter.Options{Config: json.RawMessage(startConfig), Key: leakKey, SeedAuthKey: true})
+	srv := httptest.NewTLSServer(fr.Handler())
+	t.Cleanup(srv.Close)
+
+	cfg := fmt.Sprintf(`
+terraform {
+  required_providers {
+    vyos = {
+      source = "registry.opentofu.org/Scorplionn/vyos"
+    }
+  }
+}
+
+provider "vyos" {
+  url          = %q
+  key          = %q
+  ca_cert_file = %q
+}
+
+resource "vyos_config_tree" "keys" {
+  path = "service https api keys"
+
+  lists = {
+    "id" = ["provider"]
+  }
+
+  secrets_wo = {
+    "id provider key" = %q
+  }
+}`, srv.URL, leakKey, caFileOf(t, srv), leakKey)
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		Steps: []resource.TestStep{
+			{
+				Config:             cfg,
+				ResourceName:       "vyos_config_tree.keys",
+				ImportStateId:      "service https api keys",
+				ImportState:        true,
+				ImportStateVerify:  false,
+				ImportStatePersist: true,
+				Check: func(s *terraform.State) error {
+					raw, err := json.Marshal(s)
+					if err != nil {
+						return err
+					}
+					if strings.Contains(string(raw), leakKey) {
+						return fmt.Errorf("the state holds %q:\n%s", leakKey, raw)
+					}
+					return nil
+				},
+			},
+			{
+				Config:             cfg,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+			{
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{noLeakInPlan{value: leakKey}},
+				},
+				Check: func(s *terraform.State) error {
+					raw, err := json.Marshal(s)
+					if err != nil {
+						return err
+					}
+					if strings.Contains(string(raw), leakKey) {
+						return fmt.Errorf("the state holds %q:\n%s", leakKey, raw)
+					}
+					return nil
+				},
+			},
+			{
+				Config:             cfg,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+				Check: func(*terraform.State) error {
+					if sent := fr.Commands(); len(sent) != 0 {
+						return fmt.Errorf("the router was told %v, want nothing: the value is the one it holds", sent)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
 // foreignPlanned checks that the plan removes a subtree resource's foreign
 // node: the resource's prior state holds the node's name, the planned
 // foreign is empty, and the change is an update.

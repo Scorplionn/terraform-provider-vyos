@@ -901,9 +901,19 @@ func TestResourceImport(t *testing.T) {
 	if !m.Path.IsNull() && m.Path.ValueString() != "" || m.ID.ValueString() != rootID {
 		t.Errorf("path %q, id %q", m.Path, m.ID)
 	}
-	// The fake's seeded API key is adopted as it is.
-	if v := strMap(m.Values); len(v) != 1 || v["service https api keys id provider key"] != "k" {
-		t.Errorf("values = %v, want the API key the fake authenticates with", v)
+	// The fake's seeded API key is a secret: its value is nowhere, its path
+	// is in secrets_wo_keys, and a digest of what the router holds is kept.
+	if v := strMap(m.Values); len(v) != 0 {
+		t.Errorf("values = %v, want none: the key is a secret", v)
+	}
+	if f := strSet(m.SecretsWOKeys); !slices.Equal(f, []string{"service https api keys id provider key"}) {
+		t.Errorf("secrets_wo_keys = %v, want the key's path", f)
+	}
+	if d := strMap(m.SecretsWODigests); len(d) != 1 || d["service https api keys id provider key"] == "" {
+		t.Errorf("secrets_wo_digests = %v, want one of the key", d)
+	}
+	if !m.SecretsWO.IsNull() || !m.SecretsWOVersion.IsNull() {
+		t.Errorf("secrets_wo %v, secrets_wo_version %v, want both null: nothing was sent", m.SecretsWO, m.SecretsWOVersion)
 	}
 	// interfaces dummy is a tag node; its bare value belongs to its list, not to flags.
 	if l := listMap(m.Lists); len(l) != 2 || len(l["interfaces dummy"]) != 1 || l["interfaces dummy"][0] != "dum0" || len(l["service https api keys id"]) != 1 || l["service https api keys id"][0] != "provider" {

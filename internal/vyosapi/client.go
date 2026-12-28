@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 )
@@ -382,7 +383,30 @@ func (c *Client) Configure(ctx context.Context, ops []Operation) (json.RawMessag
 	}
 	var data json.RawMessage
 	err := c.post(ctx, c.slow, "/configure", ops, &data)
+	if err != nil {
+		// The router's answer may repeat a value that was sent: what the
+		// operations carry is not for people to read.
+		if e, is := err.(*Error); is {
+			e.Message = redactValues(e.Message, ops)
+		}
+	}
 	return data, err
+}
+
+// redactValues replaces every value the operations carry, longest first, with
+// (sensitive value): the router may quote one in its answer.
+func redactValues(message string, ops []Operation) string {
+	var values []string
+	for _, op := range ops {
+		if op.Value != "" {
+			values = append(values, op.Value)
+		}
+	}
+	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
+	for _, v := range values {
+		message = strings.ReplaceAll(message, v, "(sensitive value)")
+	}
+	return message
 }
 
 // deferredCommitText is how the router reports a commit deferred to a

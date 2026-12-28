@@ -135,9 +135,9 @@ Success is reported only when step 4 finds no difference. A commit the router re
 
 ### What a resource owns
 
-With `mode = "declared"`, the default, a resource owns the nodes it declares and nothing else: whatever else is under `path` stays. With `mode = "subtree"` it owns everything under `path`: what it does not declare, and does not list in `ignore_keys`, is removed. Creating such a resource over configuration that is already there is refused, since creating it would remove it; import it first. What the resource declared at the last apply and does not declare any more is removed at the next apply, in the same commit as the rest of the change. The whole configuration cannot be owned in `subtree` mode: taking such a resource away would take the API's keys off the router with everything else, and with them the way back in.
+With `mode = "declared"`, the default, a resource owns the nodes it declares and nothing else: whatever else is under `path` stays. With `mode = "subtree"` it owns everything under `path`: what it does not declare, and does not list in `ignore_keys`, is removed — the refresh writes it to the state as `foreign`, the plan shows it as a change, and the apply removes it. Creating such a resource over configuration that is already there is warned of at the plan and refused at the apply, since creating it would remove it; import it first. What the resource declared at the last apply and does not declare any more is removed at the next apply, in the same commit as the rest of the change. The whole configuration cannot be owned in `subtree` mode: taking such a resource away would take the API's keys off the router with everything else, and with them the way back in.
 
-`foreign` lists what the router has under `path` that the resource does not own.
+`foreign` lists what the router has under `path` that the resource does not own, as paths; one can be a secret of its own, as the community of an SNMP server, and the plan and the state show it.
 
 ### Changes under `service https`
 

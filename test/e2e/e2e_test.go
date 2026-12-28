@@ -9,6 +9,7 @@
 package e2e
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -27,6 +29,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -180,6 +183,16 @@ resource "vyos_config_tree" "eth0" {
     "mtu"         = "9000"
   }
 }
+
+# The guard: a subtree resource that declares nothing — it keeps the section
+# clean. What appears under the path is named in the plan and removed at the
+# apply; what other resources own is spared by ignore_keys.
+resource "vyos_config_tree" "guard" {
+  path = "vpn"
+  mode = "subtree"
+
+  ignore_keys = ["ipsec"]
+}
 `
 
 // A self-contradictory configuration, refused at validate.
@@ -271,6 +284,11 @@ func leftAfterDestroy() map[string]any {
 		"service": map[string]any{
 			"https": map[string]any{"api": map[string]any{"keys": map[string]any{"id": map[string]any{"provider": map[string]any{"key": "key"}}}}},
 		},
+		// The guard's ignore_keys content is nobody's to remove: it stays
+		// through the guard's destroy as well.
+		"vpn": map[string]any{
+			"ipsec": map[string]any{},
+		},
 	}
 }
 
@@ -349,6 +367,16 @@ func requireDeclared(t *testing.T, what string) {
 	gotJSON, _ := json.MarshalIndent(tree, "", "  ")
 	t.Errorf("%s: the router has\n%s", what, gotJSON)
 	t.Logf("%s: the router was told\n  %s", what, strings.Join(fr.Commands(), "\n  "))
+}
+
+// routerTree is the router's configuration, as the test reads it.
+func routerTree(t *testing.T) map[string]any {
+	t.Helper()
+	var tree map[string]any
+	if err := json.Unmarshal(fr.Config(), &tree); err != nil {
+		t.Fatalf("the router's configuration is not JSON: %v", err)
+	}
+	return tree
 }
 
 // at returns the value at path and whether it exists.
@@ -565,7 +593,7 @@ func TestEndToEnd(t *testing.T) {
 					}); err != nil {
 						t.Fatalf("removing the service: %v", err)
 					}
-					if _, there := at(fr.Config(), "service", "https", "port"); there {
+					if _, there := at(routerTree(t), "service", "https", "port"); there {
 						t.Fatalf("the port is still there: %v", fr.Config())
 					}
 					fr.DropNext(1)
@@ -589,6 +617,42 @@ func TestEndToEnd(t *testing.T) {
 					return nil
 				},
 			},
+			// The guard's section gains two nodes nobody declared: one is
+			// ignored, the other is foreign. The plan names the foreign one
+			// and is a change of its own; the apply removes it and leaves
+			// the ignored one.
+			{
+				PreConfig: func() {
+					before = len(fr.Commands())
+					if err := fr.Change([]vyosapi.Operation{
+						{Op: "set", Path: []string{"vpn", "ipsec"}},
+						{Op: "set", Path: []string{"vpn", "bgp"}},
+					}); err != nil {
+						t.Fatalf("the guard's section: %v", err)
+					}
+				},
+				Config: cfg("2"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{foreignPlanned("bgp")},
+				},
+				Check: func(*terraform.State) error {
+					tree := routerTree(t)
+					if _, there := at(tree, "vpn", "bgp"); there {
+						t.Errorf("the foreign node is still on the router")
+					}
+					if _, there := at(tree, "vpn", "ipsec"); !there {
+						t.Errorf("the ignored node is gone: the router has %s, and was told %v", fr.Config(), fr.Commands()[before:])
+					}
+					requireDeclared(t, "after the guard's apply")
+					return nil
+				},
+			},
+			// With the section clean again, the plan has nothing to do.
+			{
+				Config:             cfg("2"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
 		},
 	})
 
@@ -606,4 +670,41 @@ func checkDestroy(t *testing.T) func(*terraform.State) error {
 		requireConfig(t, leftAfterDestroy(), "after destroy")
 		return nil
 	}
+}
+
+// foreignPlanned checks that the plan removes a subtree resource's foreign
+// node: the resource's prior state holds the node's name, the planned
+// foreign is empty, and the change is an update.
+func foreignPlanned(name string) plancheck.PlanCheck {
+	return foreignPlannedCheck{name}
+}
+
+type foreignPlannedCheck struct{ name string }
+
+func (c foreignPlannedCheck) CheckPlan(ctx context.Context, req plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	for _, rc := range req.Plan.ResourceChanges {
+		if rc.Address != "vyos_config_tree.guard" {
+			continue
+		}
+		before, _ := rc.Change.Before.(map[string]any)
+		foreign, _ := before["foreign"].([]any)
+		found := false
+		for _, v := range foreign {
+			if s, isText := v.(string); isText && s == c.name {
+				found = true
+			}
+		}
+		switch {
+		case !found:
+			resp.Error = fmt.Errorf("the plan's foreign does not name %q: %v", c.name, foreign)
+		case !slices.Contains(rc.Change.Actions, "update"):
+			resp.Error = fmt.Errorf("the plan's actions are %v, want an update", rc.Change.Actions)
+		}
+		after, _ := rc.Change.After.(map[string]any)
+		if planned, _ := after["foreign"].([]any); len(planned) != 0 {
+			resp.Error = fmt.Errorf("the plan keeps %v as foreign, want it removed", planned)
+		}
+		return
+	}
+	resp.Error = fmt.Errorf("vyos_config_tree.guard is not in the plan")
 }

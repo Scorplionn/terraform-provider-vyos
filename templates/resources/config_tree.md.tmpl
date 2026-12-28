@@ -90,7 +90,7 @@ resource "vyos_config_tree" "wan_addresses" {
 
 ### Everything under a path
 
-With `mode = "subtree"` the resource owns everything under `path`, and what it does not declare, and does not ignore, is removed. Creating such a resource over configuration the router already has is refused, since creating it would remove it: import the resource first, and the plan shows the whole change. The whole configuration cannot be owned in subtree mode: taking such a resource away would take the API's keys off the router with everything else, and with them the way back in.
+With `mode = "subtree"` the resource owns everything under `path`, and what it does not declare, and does not ignore, is removed. What appears there that the resource does not declare — set by hand, by a script, or left by a resource that is gone — is written to the state by the refresh, as `foreign`, and the plan shows it as a change, to be read before the apply; the apply removes it. A plan that creates such a resource over configuration the router already has warns of it, naming the nodes, and the apply refuses, since creating it would remove it: import the resource first, and the plan shows the whole change. The whole configuration cannot be owned in subtree mode: taking such a resource away would take the API's keys off the router with everything else, and with them the way back in.
 
 ```terraform
 resource "vyos_config_tree" "syslog" {
@@ -108,6 +108,19 @@ resource "vyos_config_tree" "syslog" {
   }
 }
 ```
+
+A subtree resource that declares nothing keeps a section clean: whatever appears under its path goes, save what other resources own, named in `ignore_keys`.
+
+```terraform
+resource "vyos_config_tree" "vpn" {
+  path = "vpn"
+  mode = "subtree"
+
+  ignore_keys = ["ipsec"]  # vyos_config_tree.ipsec
+}
+```
+
+`foreign` holds paths, and a path can be a secret of its own, as the community of an SNMP server is the name of a node under `service snmp community`: the plan and the state show it.
 
 ### Secrets
 

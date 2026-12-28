@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/Scorplionn/terraform-provider-vyos/internal/catalog"
@@ -220,18 +221,29 @@ func (r *configTreeResource) Read(ctx context.Context, req resource.ReadRequest,
 	resp.Diagnostics.Append(resp.State.Set(ctx, current)...)
 }
 
-// ModifyPlan fails a plan whose write-only secret digests no longer match
-// the router, naming the nodes; the state is left as it is. A plan that
-// changes secrets_wo_version goes through, as it resends the secrets and is
-// the way out. This runs before the apply as well as before the plan, so the
-// router is read here, not what Read saw.
+// ModifyPlan plans the removal of what a subtree resource does not declare,
+// and fails a plan whose write-only secret digests no longer match the
+// router, naming the nodes; the state is left as it is. A plan that changes
+// secrets_wo_version goes through, as it resends the secrets and is the way
+// out. This runs before the apply as well as before the plan, so the router
+// is read here, not what Read saw.
 func (r *configTreeResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	// A create or destroy comes with a null state or plan; nothing to check.
-	if r.router == nil || req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+	// Nothing is known without a router; a destroy has no plan.
+	if r.router == nil || req.Plan.Raw.IsNull() {
 		return
 	}
-	var plan, state configTreeModel
+	var plan configTreeModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// A resource being created has no state; what the router has under its
+	// path is said before the apply refuses over it.
+	if req.State.Raw.IsNull() {
+		r.warnForeignUnder(ctx, req, plan, resp)
+		return
+	}
+	var state configTreeModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -239,6 +251,8 @@ func (r *configTreeResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if state.Path.IsUnknown() || plan.Path.IsUnknown() {
 		return
 	}
+	r.planForeign(ctx, req, plan, state, resp)
+
 	if !plan.SecretsWOVersion.Equal(state.SecretsWOVersion) {
 		return
 	}
@@ -262,6 +276,116 @@ func (r *configTreeResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if gone := drifted(spec.Path, digests, facts); len(gone) > 0 {
 		secretChanged(&resp.Diagnostics, gone)
 	}
+}
+
+// planForeign plans the removal of what the router has under a subtree
+// resource's path that the resource does not declare. The refresh wrote it
+// to the state, as foreign, and the next apply removes it: a plan is the
+// next apply, so foreign is planned empty. Left as the state has it, the
+// plan would be the state, have nothing to do, and the removal would wait
+// for a change of its own. Only the state is asked; the router is not read.
+//
+// What else that apply makes of the resource is not known here: the update
+// writes secrets_wo_keys anew, null when it keeps none, and may take a
+// write-only secret's node and digest away, one the configuration gave up
+// without a new secrets_wo_version, which no plan shows. The framework
+// leaves computed attributes unknown when the plan changes on its own; a
+// change of foreign's alone is not one yet, so secrets_wo_keys and
+// secrets_wo_digests are made unknown here.
+func (r *configTreeResource) planForeign(ctx context.Context, req resource.ModifyPlanRequest, plan, state configTreeModel, resp *resource.ModifyPlanResponse) {
+	if plan.Mode.IsNull() || plan.Mode.IsUnknown() || plan.Mode.ValueString() != string(converge.Subtree) {
+		return
+	}
+	// An unknown foreign has nothing to take from; after the apply there is
+	// none, whatever it held.
+	if len(state.Foreign.Elements()) == 0 && !plan.Foreign.IsUnknown() {
+		return
+	}
+	plan.Foreign = types.SetValueMust(types.StringType, []attr.Value{})
+	if changedAlone(req.Plan.Raw, req.State.Raw, attrForeign) {
+		plan.SecretsWOKeys = types.SetUnknown(types.StringType)
+		plan.SecretsWODigests = types.MapUnknown(types.StringType)
+	}
+	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+}
+
+// changedAlone reports whether the plan is the state but for one attribute.
+func changedAlone(plan, state tftypes.Value, attribute string) bool {
+	var planned, held map[string]tftypes.Value
+	if err := plan.As(&planned); err != nil {
+		return false
+	}
+	if err := state.As(&held); err != nil {
+		return false
+	}
+	for name, v := range planned {
+		if name != attribute && !v.Equal(held[name]) {
+			return false
+		}
+	}
+	return true
+}
+
+// warnForeignUnder warns of what a create in subtree mode would remove: the
+// apply refuses over it, and the plan is where that is seen first. Without
+// the router, with values not known yet, or with a router that cannot be
+// read, nothing is said: the apply checks again.
+func (r *configTreeResource) warnForeignUnder(ctx context.Context, req resource.ModifyPlanRequest, plan configTreeModel, resp *resource.ModifyPlanResponse) {
+	if plan.Mode.IsNull() || plan.Mode.IsUnknown() || plan.Mode.ValueString() != string(converge.Subtree) {
+		return
+	}
+	var config configTreeModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// What is not known yet may declare any node.
+	for _, v := range []attr.Value{plan.Path, plan.Values, plan.Lists, plan.Flags, plan.Declaration, plan.Secrets, plan.IgnoreKeys, config.SecretsWO} {
+		if notKnownYet(ctx, v) {
+			return
+		}
+	}
+	// What is wrong with the declaration is said by validate and by the apply.
+	spec, _, diags := r.checked(ctx, plan, config.SecretsWO)
+	if diags.HasError() {
+		return
+	}
+	facts, err := r.router.readSteadily(ctx, spec.Path)
+	if err != nil {
+		return
+	}
+	foreign := foreignNodes(spec, facts, r.router.kindOf)
+	if len(foreign) == 0 {
+		return
+	}
+	resp.Diagnostics.AddWarning(
+		fmt.Sprintf("%s already has configuration that is not declared: %s", idFor(spec.Path), named(foreign)),
+		fmt.Sprintf("The router has the following under %s, which this resource does not declare. "+
+			"Creating it in subtree mode would remove it, so the apply refuses to: "+
+			"import the resource first to see the whole change in the plan.\n\n  terraform import vyos_config_tree.<name> %s\n\n  %s",
+			describePath(spec.Path), idFor(spec.Path), strings.Join(foreign, "\n  ")))
+}
+
+// named lists nodes for a summary: the first by name, then how many more
+// there are. The detail says them all.
+func named(nodes []string) string {
+	const shown = 10
+	if len(nodes) <= shown {
+		return strings.Join(nodes, ", ")
+	}
+	return fmt.Sprintf("%s, and %d more", strings.Join(nodes[:shown], ", "), len(nodes)-shown)
+}
+
+// notKnownYet reports whether any value under v is unknown, as one is that
+// comes from a resource not applied yet.
+func notKnownYet(ctx context.Context, v attr.Value) bool {
+	raw, _ := v.ToTerraformValue(ctx)
+	unknown := false
+	_ = tftypes.Walk(raw, func(_ *tftypes.AttributePath, v tftypes.Value) (bool, error) {
+		unknown = unknown || !v.IsKnown()
+		return true, nil
+	})
+	return unknown
 }
 
 func (r *configTreeResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {

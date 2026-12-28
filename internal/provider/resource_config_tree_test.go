@@ -169,19 +169,26 @@ func (h *harness) modifyPlan(args map[string]any, state tfsdk.State) *resource.M
 	if err := state.Raw.As(&prior); err != nil {
 		h.t.Fatalf("the values of the state: %v", err)
 	}
+	// Computed attributes the configuration leaves out come from the state;
+	// of a resource that has no state yet there is nothing to take.
 	for name := range plan {
-		if h.sch.Attributes[name].IsComputed() {
-			// Of a resource that has no state yet there is nothing to take.
-			if v, ok := prior[name]; ok {
-				plan[name] = v
+		if given, set := args[name]; h.sch.Attributes[name].IsComputed() && (!set || given == nil) {
+			if held, ok := prior[name]; ok {
+				plan[name] = held
 			}
 		}
 	}
-	resp := &resource.ModifyPlanResponse{}
+	// The framework hands ModifyPlan the plan it has built, and reads the
+	// response's plan as the final one: write into the same value, or the
+	// changes made here would not reach the response.
+	planRaw := tftypes.NewValue(ty, plan)
+	resp := &resource.ModifyPlanResponse{
+		Plan: tfsdk.Plan{Schema: h.sch, Raw: planRaw},
+	}
 	h.res.ModifyPlan(h.ctx, resource.ModifyPlanRequest{
 		Config: tfsdk.Config{Schema: h.sch, Raw: h.configValue(args)},
 		State:  state,
-		Plan:   tfsdk.Plan{Schema: h.sch, Raw: tftypes.NewValue(ty, plan)},
+		Plan:   tfsdk.Plan{Schema: h.sch, Raw: planRaw},
 	}, resp)
 	return resp
 }

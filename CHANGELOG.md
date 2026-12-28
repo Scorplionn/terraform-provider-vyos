@@ -4,6 +4,16 @@ All notable changes to the provider are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.9] - 2026-12-28
+
+### Fixed
+
+- What the router has under a `subtree` resource's path, and the resource does not declare, was written to the state as `foreign` and made no change in the plan: the plan said `No changes`, and the removal waited for a change of its own. `foreign` is a change of its own now: the plan shows it going, and the apply removes it. **The first plan after the upgrade may show removals: read it before the apply.** With that the only change, `secrets_wo_keys` and `secrets_wo_digests` are shown as known after apply, for the apply decides them. `foreign` holds node paths, and one can be a secret of its own, as the community of an SNMP server: the plan and the state show it. Found in 0.1.8.
+
+### Added
+
+- A plan that creates a `subtree` resource over configuration the router already has warns of it, naming the nodes in its summary; the apply refuses, as before, and says how to import the resource first. The warning waits for values that are not known yet and for the router to answer.
+
 ## [0.1.8] - 2026-12-22
 
 ### Security

@@ -90,7 +90,7 @@ resource "vyos_config_tree" "wan_addresses" {
 
 ### Everything under a path
 
-With `mode = "subtree"` the resource owns everything under `path`, and what it does not declare, and does not ignore, is removed. Creating such a resource over configuration the router already has is refused, since creating it would remove it: import the resource first, and the plan shows the whole change. The whole configuration cannot be owned in subtree mode: taking such a resource away would take the API's keys off the router with everything else, and with them the way back in.
+With `mode = "subtree"` the resource owns everything under `path`, and what it does not declare, and does not ignore, is removed. What appears there that the resource does not declare — set by hand, by a script, or left by a resource that is gone — is written to the state by the refresh, as `foreign`, and the plan shows it as a change, to be read before the apply; the apply removes it. A plan that creates such a resource over configuration the router already has warns of it, naming the nodes, and the apply refuses, since creating it would remove it: import the resource first, and the plan shows the whole change. The whole configuration cannot be owned in subtree mode: taking such a resource away would take the API's keys off the router with everything else, and with them the way back in.
 
 ```terraform
 resource "vyos_config_tree" "syslog" {
@@ -108,6 +108,19 @@ resource "vyos_config_tree" "syslog" {
   }
 }
 ```
+
+A subtree resource that declares nothing keeps a section clean: whatever appears under its path goes, save what other resources own, named in `ignore_keys`.
+
+```terraform
+resource "vyos_config_tree" "vpn" {
+  path = "vpn"
+  mode = "subtree"
+
+  ignore_keys = ["ipsec"]  # vyos_config_tree.ipsec
+}
+```
+
+`foreign` holds paths, and a path can be a secret of its own, as the community of an SNMP server is the name of a node under `service snmp community`: the plan and the state show it.
 
 ### Secrets
 
@@ -246,7 +259,7 @@ The ID `root` is the resource about the whole configuration, whose path is the e
 
 ### Read-Only
 
-- `foreign` (Set of String) Paths are relative to `path` and written the way the CLI shows them. What the router has under `path` that this resource does not declare and does not ignore. `subtree` mode removes it at the next apply. `declared` mode leaves it and reports nothing.
+- `foreign` (Set of String) Paths are relative to `path` and written the way the CLI shows them. What the router has under `path` that this resource does not declare and does not ignore. `subtree` mode removes it: the refresh writes it here, the plan shows it as a change, and the next apply removes it. `declared` mode leaves it and reports nothing. The names are paths, and one can be a secret of its own, as the community of an SNMP server: the plan and the state show it.
 - `id` (String) The path, or `root` for the whole configuration.
 - `secrets_wo_digests` (Map of String, Sensitive) Paths are relative to `path` and written the way the CLI shows them. For every node `secrets_wo` set, a digest of what the router came to hold under it, which is not the value: the value is in no state. Every plan checks the router against these digests, and fails when a write-only secret was changed on the router, naming the nodes. To have the secrets sent again, change `secrets_wo_version`. The digests are marked sensitive: a salted hash still lets a weak password be told apart by brute force. Sensitive hides them from the plan and the CLI output; the state still holds them — restrict who can read it.
 - `secrets_wo_keys` (Set of String) Paths are relative to `path` and written the way the CLI shows them. The nodes that `secrets_wo` set, by path. The values are kept nowhere, not in the state; the paths are, and are what the resource takes away when it is destroyed, or when the secrets are sent again without one of them.

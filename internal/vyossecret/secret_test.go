@@ -123,6 +123,50 @@ func TestShowsIsWhatHoldShows(t *testing.T) {
 	}
 }
 
+// Due says what is sent again: a secret never recorded, one the router holds
+// something else of, and one it holds something else than the state recorded.
+// What the router holds as it did, checked or not, stays; a secret the router
+// came to hold after it was sent again is not sent once more.
+func TestDueSendsWhatTheRouterDoesNotHold(t *testing.T) {
+	snmpKey, _ := snmpKeysOf("maplesyrup", false)
+	newsyrupKey, _ := snmpKeysOf("newsyrup", false)
+	otherKey, _ := snmpKeysOf("another syrup", false)
+
+	tests := []struct {
+		name   string
+		path   string
+		secret string
+		router leaves
+		digest string
+		want   bool
+	}{
+		{"the router holds what was recorded, as it was sent", psk, "s3cret", leaves{psk: "s3cret"}, Digest("s3cret"), false},
+		{"never recorded, whatever the router holds", psk, "s3cret", leaves{psk: "s3cret"}, "", true},
+		{"never recorded, and the router holds nothing", psk, "s3cret", leaves{}, "", true},
+		{"the value changed where it comes from", psk, "fresh", leaves{psk: "s3cret"}, Digest("s3cret"), true},
+		{"changed on the router", psk, "s3cret", leaves{psk: "by hand"}, Digest("s3cret"), true},
+		{"gone from the router", psk, "s3cret", leaves{}, Digest("s3cret"), true},
+		{"sent and recorded again", psk, "fresh", leaves{psk: "fresh"}, Digest("fresh"), false},
+		{"a digest of a kind this provider did not make", psk, "s3cret", leaves{psk: "s3cret"}, "not-a-digest", true},
+		{"a password the router still holds the hash of", loginPassword, "s3cret", leaves{loginHash: loginHashOf("s3cret")}, Digest(loginHashOf("s3cret")), false},
+		{"a password whose value changed where it comes from", loginPassword, "fresh", leaves{loginHash: loginHashOf("s3cret")}, Digest(loginHashOf("s3cret")), true},
+		{"a password changed on the router", loginPassword, "s3cret", leaves{loginHash: loginHashOf("by hand")}, Digest(loginHashOf("s3cret")), true},
+		{"a password gone from the router", loginPassword, "s3cret", leaves{}, Digest(loginHashOf("s3cret")), true},
+		{"a password of a kind the router is not checked of, holding what it held", loginPassword, "s3cret", leaves{loginHash: "$2b$12$KIXQxJ9v8eW8mZqL5nO6Vu"}, Digest("$2b$12$KIXQxJ9v8eW8mZqL5nO6Vu"), false},
+		{"a password of a kind the router is not checked of, holding another value", loginPassword, "s3cret", leaves{loginHash: "$2b$12$KIXQxJ9v8eW8mZqL5nO6Vu"}, Digest("another"), true},
+		{"an SNMPv3 key the router still makes of the passphrase", snmpAuth, "maplesyrup", leaves{snmpAuthKey: snmpKey, snmpEngine: engine}, Digest(snmpKey), false},
+		{"an SNMPv3 passphrase whose value changed where it comes from", snmpAuth, "newsyrup", leaves{snmpAuthKey: snmpKey, snmpEngine: engine}, Digest(snmpKey), true},
+		{"an SNMPv3 key changed on the router", snmpAuth, "maplesyrup", leaves{snmpAuthKey: otherKey, snmpEngine: engine}, Digest(snmpKey), true},
+		{"an SNMPv3 passphrase of a kind not checked, holding what it held", snmpAuth, "maplesyrup", leaves{snmpAuthKey: snmpKey}, Digest(snmpKey), false},
+		{"an SNMPv3 passphrase of a kind not checked, the digest of another value", snmpAuth, "maplesyrup", leaves{snmpAuthKey: snmpKey}, Digest(newsyrupKey), true},
+	}
+	for _, tt := range tests {
+		if got := Due(Hold(tt.path, tt.secret, tt.router.at), tt.digest); got != tt.want {
+			t.Errorf("%s: Due() = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
 // Beside is keyed by the leaf's name alone.
 func TestBesideIsKnownByTheLeafsName(t *testing.T) {
 	if instead, known := Beside("plaintext-password"); !known || instead != "encrypted-password" {

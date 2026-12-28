@@ -158,8 +158,9 @@ func configTreeSchema() schema.Schema {
 				WriteOnly:   true,
 				ElementType: types.StringType,
 				MarkdownDescription: relative + "What `values` is, for values that must not be written anywhere, neither to the plan nor to the state. " +
-					"Needs Terraform or OpenTofu 1.11 or later. They are sent when the resource is created and whenever `secrets_wo_version` changes, " +
-					"and never compared as values are: that is for nodes whose value the router rewrites when it commits, such as `plaintext-password`. " +
+					"Needs Terraform or OpenTofu 1.11 or later. They are sent when the resource is created, whenever `secrets_wo_version` changes, " +
+					"and whenever the router does not hold what `secrets_wo` name: every plan compares the two, and what differs is sent at the apply. " +
+					"They are still never compared as values are: that is for nodes whose value the router rewrites when it commits, such as `plaintext-password`. " +
 					"After they were sent the router is asked to hold them all the same: as they were sent, or as the hash it makes of them, " +
 					"which is checked for the password of a login user and for the key of an SNMPv3 user. " +
 					"What it holds then is kept as a digest, with which every later plan tells whether a write-only secret was changed on the router. " +
@@ -167,23 +168,25 @@ func configTreeSchema() schema.Schema {
 			},
 			attrWOVersion: schema.StringAttribute{
 				Optional: true,
-				MarkdownDescription: "Any string that changes when `secrets_wo` change. It is what makes Terraform send them again: " +
-					"the secrets themselves are nowhere to compare with. It is also the way out of a plan that fails because " +
-					"a write-only secret was changed on the router: change it, and the secrets are sent again.",
+				MarkdownDescription: "Any string that changes when `secrets_wo` change. The provider compares `secrets_wo` with the router at every plan, " +
+					"but a secret the router holds in a form it cannot check is sent only with a new `secrets_wo_version`, " +
+					"and changing it is what sends everything again, when the whole of `secrets_wo` is to be sent once more.",
 			},
 			attrWOKeys: schema.SetAttribute{
 				Computed:    true,
 				ElementType: types.StringType,
 				MarkdownDescription: relative + "The nodes that `secrets_wo` set, by path. The values are kept nowhere, not in the state; the paths are, " +
-					"and are what the resource takes away when it is destroyed, or when the secrets are sent again without one of them.",
+					"and are what the resource takes away when it is destroyed, or when the secrets are sent again without one of them. " +
+					"The plan writes them as the configuration has them: a key added or taken out is a change of its own there.",
 			},
 			attrWODigests: schema.MapAttribute{
 				Computed:    true,
 				Sensitive:   true,
 				ElementType: types.StringType,
 				MarkdownDescription: relative + "For every node `secrets_wo` set, a digest of what the router came to hold under it, which is not the value: " +
-					"the value is in no state. Every plan checks the router against these digests, and fails when a write-only secret was changed " +
-					"on the router, naming the nodes. To have the secrets sent again, change `secrets_wo_version`. " +
+					"the value is in no state. Every plan compares the router with these digests: what the router does not hold as it did is sent again, " +
+					"and what changed on the router is said in a warning, naming the nodes. In a plan that changes anything, the digests are shown " +
+					"as known after apply, for the apply decides them. " +
 					"The digests are marked sensitive: a salted hash still lets a weak password be told apart by brute force. Sensitive hides them from the plan and the CLI output; the state still holds them — restrict who can read it.",
 			},
 			attrIgnoreKeys: schema.SetAttribute{

@@ -113,8 +113,11 @@ resource "vyos_config_tree" "system" {
   # The router replaces the password with a hash when it commits, as a VyOS
   # router does. No state holds the password: what the router came to hold
   # of it is digested, and every plan checks the router against that.
+  # Where the value comes from, as from Vault through an ephemeral resource,
+  # the provider asks for it on every plan: what differs is sent, without a
+  # new version. The extra entry is what the later steps add and change.
   secrets_wo = {
-    "login user admin authentication plaintext-password" = "nowhere-at-all"
+    "login user admin authentication plaintext-password" = "nowhere-at-all"%s
   }
 
   secrets_wo_version = %q
@@ -489,7 +492,13 @@ func TestEndToEnd(t *testing.T) {
 	url := srv.URL
 
 	cfg := func(passwordVersion string) string {
-		return fmt.Sprintf(cfgFormat, url, caFile, passwordVersion)
+		return fmt.Sprintf(cfgFormat, url, caFile, "", passwordVersion)
+	}
+	// The extra write-only secret the later steps add, change, and see set
+	// back, all without a new secrets_wo_version: the value comes from a
+	// source of its own, as from Vault through an ephemeral resource.
+	withSecret := func(passwordVersion, value string) string {
+		return fmt.Sprintf(cfgFormat, url, caFile, fmt.Sprintf(",\n    %q = %q", "proxy port", value), passwordVersion)
 	}
 
 	resource.Test(t, resource.TestCase{
@@ -550,7 +559,8 @@ func TestEndToEnd(t *testing.T) {
 					return nil
 				},
 			},
-			// A write-only secret changed on the router: the plan fails.
+			// A write-only secret changed on the router: the plan does not
+			// fail, and the apply sets it back from secrets_wo.
 			{
 				PreConfig: func() {
 					if err := fr.Change([]vyosapi.Operation{
@@ -560,9 +570,14 @@ func TestEndToEnd(t *testing.T) {
 						t.Fatalf("the hand change: %v", err)
 					}
 				},
-				Config:      cfg("1"),
-				PlanOnly:    true,
-				ExpectError: regexp.MustCompile("A write-only secret was changed on the router"),
+				Config: cfg("1"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: func(*terraform.State) error {
+					requireDeclared(t, "after the password was set back")
+					return nil
+				},
 			},
 			// A new version resends the password; the plan is empty after.
 			{
@@ -650,6 +665,67 @@ func TestEndToEnd(t *testing.T) {
 			// With the section clean again, the plan has nothing to do.
 			{
 				Config:             cfg("2"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+			// A key added to secrets_wo is sent without a new
+			// secrets_wo_version, and the plan is the configuration again.
+			{
+				Config: withSecret("2", "vault-port"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: func(*terraform.State) error {
+					if v, there := at(routerTree(t), "system", "proxy", "port"); !there || v != "vault-port" {
+						t.Errorf("the router has %v under system proxy port, want the value from secrets_wo", v)
+					}
+					return nil
+				},
+			},
+			{
+				Config:             withSecret("2", "vault-port"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+			// A value that changed where it comes from is sent the same way.
+			{
+				Config: withSecret("2", "another-vault"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: func(*terraform.State) error {
+					if v, there := at(routerTree(t), "system", "proxy", "port"); !there || v != "another-vault" {
+						t.Errorf("the router has %v under system proxy port, want the value from secrets_wo", v)
+					}
+					return nil
+				},
+			},
+			{
+				Config:             withSecret("2", "another-vault"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+			// A secret changed on the router does not fail the plan: the
+			// apply sets it back, and the plan is the configuration again.
+			{
+				PreConfig: func() {
+					if err := fr.Change([]vyosapi.Operation{{Op: "set", Path: []string{"system", "proxy", "port"}, Value: "set-by-hand"}}); err != nil {
+						t.Fatalf("the hand change: %v", err)
+					}
+				},
+				Config: withSecret("2", "another-vault"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: func(*terraform.State) error {
+					if v, there := at(routerTree(t), "system", "proxy", "port"); !there || v != "another-vault" {
+						t.Errorf("the router has %v under system proxy port, want it set back from secrets_wo", v)
+					}
+					return nil
+				},
+			},
+			{
+				Config:             withSecret("2", "another-vault"),
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: false,
 			},

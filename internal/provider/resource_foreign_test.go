@@ -88,10 +88,11 @@ func TestPlanRemovesForeignNodes(t *testing.T) {
 	if plan.Plan.Raw.Equal(read.State.Raw) {
 		t.Error("the plan is the state: it would have nothing to do")
 	}
-	// The update writes the secrets' attributes anew, so the plan does not
-	// pretend to know them; nothing else changes.
-	if !m.SecretsWOKeys.IsUnknown() || !m.SecretsWODigests.IsUnknown() {
-		t.Errorf("secrets_wo_keys %s, secrets_wo_digests %s in the plan, want both unknown", m.SecretsWOKeys, m.SecretsWODigests)
+	// The update writes secrets_wo_keys from the configuration and decides
+	// the digests: the keys are planned as the configuration has them — this
+	// resource keeps none — and the digests stay unknown.
+	if m.SecretsWOKeys.IsUnknown() || len(strSet(m.SecretsWOKeys)) != 0 || !m.SecretsWODigests.IsUnknown() {
+		t.Errorf("secrets_wo_keys %s, secrets_wo_digests %s in the plan, want the configuration's keys and unknown digests", m.SecretsWOKeys, m.SecretsWODigests)
 	}
 	if sent := h.fr.Commands()[before:]; len(sent) != 0 {
 		t.Errorf("the plan sent %v", sent)
@@ -114,11 +115,11 @@ func TestPlanRemovesForeignNodes(t *testing.T) {
 	}
 }
 
-// With write-only secrets, the apply that removes the foreign node may take
-// a secret's node and digest away too, which no plan shows: with nothing
-// else to change, secrets_wo_keys and secrets_wo_digests are unknown in the
-// plan. A new secrets_wo_version is a change of its own; the foreign node
-// is planned away all the same, and those stay as the state has them.
+// With write-only secrets, the apply that removes the foreign node writes
+// secrets_wo_keys from the configuration and decides the digests: the keys
+// are planned as the configuration has them, and the digests are unknown. A
+// new secrets_wo_version is a change of its own; the foreign node is planned
+// away all the same, and the digests stay unknown with it too.
 func TestPlanRemovesForeignNodesOfAResourceWithSecrets(t *testing.T) {
 	h := newHarness(t, `{"system":{}}`, nil)
 	args := map[string]any{
@@ -148,8 +149,8 @@ func TestPlanRemovesForeignNodesOfAResourceWithSecrets(t *testing.T) {
 	if f := strSet(m.Foreign); len(f) != 0 {
 		t.Errorf("the plan keeps %v as foreign, want the node removed", f)
 	}
-	if !m.SecretsWOKeys.IsUnknown() || !m.SecretsWODigests.IsUnknown() {
-		t.Errorf("secrets_wo_keys %s, secrets_wo_digests %s in the plan, want both unknown", m.SecretsWOKeys, m.SecretsWODigests)
+	if m.SecretsWOKeys.IsUnknown() || !slices.Equal(strSet(m.SecretsWOKeys), []string{"proxy password"}) || !m.SecretsWODigests.IsUnknown() {
+		t.Errorf("secrets_wo_keys %s, secrets_wo_digests %s in the plan, want the configuration's keys and unknown digests", m.SecretsWOKeys, m.SecretsWODigests)
 	}
 	upd := h.update(args, read.State)
 	if upd.Diagnostics.HasError() {
@@ -183,17 +184,18 @@ func TestPlanRemovesForeignNodesOfAResourceWithSecrets(t *testing.T) {
 		t.Errorf("with a new secrets_wo_version the plan keeps %v as foreign, want the node removed", f)
 	}
 	if f := strSet(m.SecretsWOKeys); !slices.Equal(f, []string{"proxy password"}) {
-		t.Errorf("the paths of the write-only secrets = %v in the plan, want them as the state has them", f)
+		t.Errorf("the paths of the write-only secrets = %v in the plan, want the configuration's", f)
 	}
-	if m.SecretsWODigests.IsNull() || m.SecretsWODigests.IsUnknown() || len(strMap(m.SecretsWODigests)) != 1 {
-		t.Errorf("the digests of the write-only secrets = %s in the plan, want them as the state has them", m.SecretsWODigests)
+	if !m.SecretsWODigests.IsUnknown() {
+		t.Errorf("the digests of the write-only secrets = %s in the plan, want them unknown: a new version sends everything", m.SecretsWODigests)
 	}
 }
 
 // A write-only secret given up without a new secrets_wo_version changes
-// nothing a plan can see. With a foreign node to remove, the apply runs and
-// takes the secret's node away: the plan leaves secrets_wo_keys and
-// secrets_wo_digests unknown, and the state after the apply is the plan.
+// nothing a plan can see of the secret itself. With a foreign node to remove,
+// the apply runs and takes the secret's node away: the plan writes the keys
+// as the configuration has them, leaves the digests unknown, and the state
+// after the apply is the plan.
 func TestPlanTakesAGivenUpSecretAlongWithTheForeignRemoval(t *testing.T) {
 	h := newHarness(t, `{"system":{}}`, nil)
 	created := h.create(map[string]any{
@@ -224,8 +226,9 @@ func TestPlanTakesAGivenUpSecretAlongWithTheForeignRemoval(t *testing.T) {
 		t.Fatalf("the plan: %v", plan.Diagnostics)
 	}
 	m := plannedOf(t, h.ctx, plan.Plan)
-	if len(strSet(m.Foreign)) != 0 || !m.SecretsWOKeys.IsUnknown() || !m.SecretsWODigests.IsUnknown() {
-		t.Fatalf("the plan has foreign %v, secrets_wo_keys %s, secrets_wo_digests %s; want it removed and both unknown",
+	if len(strSet(m.Foreign)) != 0 || m.SecretsWOKeys.IsUnknown() ||
+		!slices.Equal(strSet(m.SecretsWOKeys), []string{"host-name"}) || !m.SecretsWODigests.IsUnknown() {
+		t.Fatalf("the plan has foreign %v, secrets_wo_keys %s, secrets_wo_digests %s; want it removed, the configuration's keys, and unknown digests",
 			strSet(m.Foreign), m.SecretsWOKeys, m.SecretsWODigests)
 	}
 	upd := h.update(given, read.State)
@@ -245,9 +248,11 @@ func TestPlanTakesAGivenUpSecretAlongWithTheForeignRemoval(t *testing.T) {
 	}
 }
 
-// A write-only secret changed on the router fails the plan as before,
-// foreign nodes or not.
-func TestPlanStillFailsOnASecretChangedOnTheRouter(t *testing.T) {
+// A write-only secret changed on the router, by hand or taken away, is set
+// back from secrets_wo without a new secrets_wo_version, and the plan warns
+// of it, naming the node. The foreign node is planned away all the same, and
+// the next plan is the state again.
+func TestPlanSendsBackASecretChangedOnTheRouter(t *testing.T) {
 	h := newHarness(t, `{"system":{}}`, nil)
 	args := map[string]any{
 		"path":        "system",
@@ -259,18 +264,57 @@ func TestPlanStillFailsOnASecretChangedOnTheRouter(t *testing.T) {
 	if created.Diagnostics.HasError() {
 		t.Fatalf("Create(): %v", created.Diagnostics)
 	}
-	if err := h.fr.Change([]vyosapi.Operation{
-		{Op: "delete", Path: []string{"system", "host-name"}},
-		{Op: "set", Path: []string{"system", "domain-name"}, Value: "example.net"},
-	}); err != nil {
-		t.Fatalf("Change() error: %v", err)
-	}
-	read := h.read(created.State)
-	plan := h.modifyPlan(args, read.State)
-	changedOnRouter(t, plan.Diagnostics, "host-name")
-	// The plan says what it would do with the foreign node all the same.
-	if f := strSet(plannedOf(t, h.ctx, plan.Plan).Foreign); len(f) != 0 {
-		t.Errorf("the plan keeps %v as foreign, want the node removed", f)
+	for name, change := range map[string][]vyosapi.Operation{
+		"deleted": {{Op: "delete", Path: []string{"system", "host-name"}}},
+		"changed": {{Op: "set", Path: []string{"system", "host-name"}, Value: "by hand"}},
+	} {
+		if err := h.fr.Change(change); err != nil {
+			t.Fatalf("Change() error: %v", err)
+		}
+		read := h.read(created.State)
+		if read.Diagnostics.HasError() {
+			t.Fatalf("Read(): %v", read.Diagnostics)
+		}
+		before := len(h.fr.Commands())
+		plan := h.modifyPlan(args, read.State)
+		if plan.Diagnostics.HasError() {
+			t.Fatalf("the plan of a secret %s on the router: %v", name, plan.Diagnostics)
+		}
+		w := plan.Diagnostics.Warnings()
+		summary := fmt.Sprintf("Write-only secrets under %q were changed on the router and will be set again: host-name", "system")
+		if len(w) != 1 || w[0].Summary() != summary {
+			t.Fatalf("the plan of a secret %s on the router says %v, want one warning %q", name, plan.Diagnostics, summary)
+		}
+		m := plannedOf(t, h.ctx, plan.Plan)
+		if f := strSet(m.Foreign); len(f) != 0 {
+			t.Errorf("the plan keeps %v as foreign, want the node removed", f)
+		}
+		if f := strSet(m.SecretsWOKeys); !slices.Equal(f, []string{"host-name"}) {
+			t.Errorf("the paths of the write-only secrets = %v in the plan, want the configuration's", f)
+		}
+		if !m.SecretsWODigests.IsUnknown() {
+			t.Errorf("the digests of the write-only secrets = %s in the plan, want them unknown", m.SecretsWODigests)
+		}
+		if strings.Contains(fmt.Sprintf("%#v", plan.Plan.Raw), "one-secret") {
+			t.Error("the write-only secret is in the plan")
+		}
+
+		// The apply sets the secret back, and the next plan is the state.
+		upd := h.update(args, read.State)
+		if upd.Diagnostics.HasError() {
+			t.Fatalf("Update(): %v", upd.Diagnostics)
+		}
+		requirePlanned(t, plan.Plan, upd.State)
+		if sent := h.fr.Commands()[before:]; !slices.Equal(sent, []string{"set system host-name one-secret"}) {
+			t.Errorf("the router got %v, want the secret set back alone", sent)
+		}
+		if got := h.fr.show("system"); got != `{"host-name":"one-secret"}` {
+			t.Errorf("the router has %s, want the value from secrets_wo", got)
+		}
+		read = h.read(upd.State)
+		if plan := h.modifyPlan(args, read.State); plan.Diagnostics.HasError() || !plan.Plan.Raw.Equal(read.State.Raw) {
+			t.Errorf("the plan after the secret was set back is not the state: %v", plan.Diagnostics)
+		}
 	}
 }
 

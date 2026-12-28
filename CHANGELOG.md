@@ -8,8 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
-- What the router has under a `subtree` resource's path, and the resource does not declare, was written to the state as `foreign` and made no change in the plan: the plan said `No changes`, and the removal waited for a change of its own. `foreign` is a change of its own now: the plan shows it going, and the apply removes it. **The first plan after the upgrade may show removals: read it before the apply.** With that the only change, `secrets_wo_keys` and `secrets_wo_digests` are shown as known after apply, for the apply decides them. `foreign` holds node paths, and one can be a secret of its own, as the community of an SNMP server: the plan and the state show it. Found in 0.1.8.
+- What the router has under a `subtree` resource's path, and the resource does not declare, was written to the state as `foreign` and made no change in the plan: the plan said `No changes`, and the removal waited for a change of its own. `foreign` is a change of its own now: the plan shows it going, and the apply removes it. **The first plan after the upgrade may show removals: read it before the apply.** With that the only change, `secrets_wo_digests` is shown as known after apply, for the apply decides it. `foreign` holds node paths, and one can be a secret of its own, as the community of an SNMP server: the plan and the state show it. Found in 0.1.8.
 - A plan that changes the description of an existing `subtree` resource — its declaration, `ignore_keys`, or the mode — warns of the configuration the change makes foreign, naming the nodes: the apply removes it, and without the warning the plan would not show the removal. A line taken out of `ignore_keys`, or a change of the mode, measures what is under the path against the new description. Found in 0.1.8.
+- A key added to `secrets_wo` without a new `secrets_wo_version` was never sent, and nothing said so. In `subtree` mode, with the node on the router already, the state held it as `foreign` for good. Found in 0.1.8.
+
+### Changed
+
+- `secrets_wo` is compared with the router at every plan, and what differs is sent, without a new `secrets_wo_version`: a key added, a value changed where it comes from, a secret changed on the router. **A secret changed on the router no longer fails the plan: the plan warns, naming it, and the apply sets it back from `secrets_wo`. The first plan after the upgrade may show secrets that were changed without a new version: read it before the apply.** A new `secrets_wo_version` still sends them all, and is what sends a secret the provider cannot check on the router.
+- A key taken out of `secrets_wo` is a change of its own: the plan shows it in `secrets_wo_keys`, and the apply removes the node.
 
 ### Added
 

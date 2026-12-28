@@ -212,10 +212,11 @@ func TestUncheckedSecretIsSaid(t *testing.T) {
 	}
 }
 
-// A plan fails on a write-only secret changed on the router; a plan that
-// changes secrets_wo_version goes through, as it resends them. Create,
-// destroy and digest-less states are skipped; an unreadable router is
-// warned of, not passed over in silence.
+// A plan tells of a write-only secret changed on the router with a warning,
+// and the update sets it back; a plan that changes secrets_wo_version sends
+// everything, as it always did. Create and destroy are skipped; a state
+// without digests sends its secret once; an unreadable router is warned of,
+// not passed over in silence.
 func TestPlanTellsOfASecretChangedOnTheRouter(t *testing.T) {
 	args := map[string]any{
 		"path":        "system",
@@ -246,28 +247,51 @@ func TestPlanTellsOfASecretChangedOnTheRouter(t *testing.T) {
 		t.Errorf("the plan of a resource being destroyed says %s, want nothing", said(destroyed))
 	}
 
-	// Changed on the router: the plan fails, and names the node.
+	// Changed on the router: the plan warns, naming the node, and the update
+	// sets the secret back; the next plan is the state again.
 	away := []vyosapi.Operation{{Op: "delete", Path: []string{"system", "host-name"}}}
 	if err := h.fr.Change(away); err != nil {
 		t.Fatalf("Change() error: %v", err)
 	}
-	changedOnRouter(t, h.modifyPlan(args, created.State).Diagnostics, "host-name")
+	changed := h.modifyPlan(args, created.State)
+	if w := changed.Diagnostics.Warnings(); changed.Diagnostics.HasError() || len(w) != 1 ||
+		w[0].Summary() != `Write-only secrets under "system" were changed on the router and will be set again: host-name` {
+		t.Fatalf("the plan of a changed secret says %s, want one warning naming the node", said(changed))
+	}
+	if strings.Contains(fmt.Sprintf("%#v", changed.Plan.Raw), "one-secret") {
+		t.Error("the write-only secret is in the plan")
+	}
+	upd := h.update(args, created.State)
+	if upd.Diagnostics.HasError() {
+		t.Fatalf("the update that sets the secret back fails: %v", upd.Diagnostics)
+	}
+	if got := h.fr.show("system"); got != `{"host-name":"one-secret"}` {
+		t.Errorf("the router has %s, want the value from secrets_wo", got)
+	}
+	read := h.read(upd.State)
+	if plan := h.modifyPlan(args, read.State); plan.Diagnostics.HasError() || !plan.Plan.Raw.Equal(read.State.Raw) {
+		t.Errorf("the plan after the secret was set back is not the state: %v", plan.Diagnostics)
+	}
 
-	// A new version is the way out: its plan goes through and the update resends.
+	// A new version sends everything, as it always did: its plan goes through.
 	again := map[string]any{
 		"path":        "system",
 		"secrets_wo":  map[string]string{"host-name": "one-secret"},
 		attrWOVersion: "2",
 	}
-	if plan := h.modifyPlan(again, created.State); said(plan) != "[]" {
+	if err := h.fr.Change(away); err != nil {
+		t.Fatalf("Change() error: %v", err)
+	}
+	if plan := h.modifyPlan(again, upd.State); plan.Diagnostics.HasError() {
 		t.Errorf("the plan that sends the secret again says %s, want to go through", said(plan))
 	}
-	upd := h.update(again, created.State)
+	upd = h.update(again, upd.State)
 	if upd.Diagnostics.HasError() {
 		t.Errorf("the update that sends the secret again fails: %v", upd.Diagnostics)
 	}
 
-	// A state from before digests are kept goes on as before.
+	// A state from before digests are kept sends the secret once, and the
+	// plan after it is the state again.
 	if err := h.fr.Change(away); err != nil {
 		t.Fatalf("Change() error: %v", err)
 	}
@@ -282,8 +306,16 @@ func TestPlanTellsOfASecretChangedOnTheRouter(t *testing.T) {
 	}
 	without[attrWODigests] = tftypes.NewValue(h.sch.Type().TerraformType(h.ctx).(tftypes.Object).AttributeTypes[attrWODigests], nil)
 	old := tfsdk.State{Schema: h.sch, Raw: tftypes.NewValue(h.sch.Type().TerraformType(h.ctx), without)}
-	if plan := h.modifyPlan(again, old); said(plan) != "[]" {
-		t.Errorf("the plan over a state that keeps no digest says %s, want to go on as before", said(plan))
+	if plan := h.modifyPlan(again, old); plan.Diagnostics.HasError() {
+		t.Errorf("the plan over a state that keeps no digest says %s, want to send the secret once", said(plan))
+	}
+	upd = h.update(again, old)
+	if upd.Diagnostics.HasError() {
+		t.Fatalf("the update over a state that keeps no digest fails: %v", upd.Diagnostics)
+	}
+	read = h.read(upd.State)
+	if plan := h.modifyPlan(again, read.State); plan.Diagnostics.HasError() || !plan.Plan.Raw.Equal(read.State.Raw) {
+		t.Errorf("the plan over a state that kept no digest, after the secret was sent, is not the state: %v", plan.Diagnostics)
 	}
 
 	// A silent router is warned of; the update rechecks before it writes.
@@ -292,5 +324,311 @@ func TestPlanTellsOfASecretChangedOnTheRouter(t *testing.T) {
 	plan := h.modifyPlan(again, upd.State)
 	if w := plan.Diagnostics.Warnings(); plan.Diagnostics.HasError() || len(w) != 1 || w[0].Summary() != "A write-only secret cannot be checked against the router" {
 		t.Errorf("the plan over a router that cannot be read says %s, want one warning", said(plan))
+	}
+}
+
+// A key added to secrets_wo is sent without a new secrets_wo_version, and is
+// not warned of: secrets_wo_keys shows it. The node was not on the router.
+func TestPlanSendsANewKeyWithoutANewVersion(t *testing.T) {
+	h := newHarness(t, `{"system":{}}`, nil)
+	args := map[string]any{
+		"path":        "system",
+		"secrets_wo":  map[string]string{"host-name": "one-secret"},
+		attrWOVersion: "1",
+	}
+	created := h.create(args)
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	added := map[string]any{
+		"path":        "system",
+		"secrets_wo":  map[string]string{"host-name": "one-secret", "proxy password": "other-secret"},
+		attrWOVersion: "1",
+	}
+	plan := h.modifyPlan(added, created.State)
+	if plan.Diagnostics.HasError() || len(plan.Diagnostics.Warnings()) != 0 {
+		t.Fatalf("the plan of a new key says %v, want nothing: secrets_wo_keys shows it", plan.Diagnostics)
+	}
+	m := plannedOf(t, h.ctx, plan.Plan)
+	if f := strSet(m.SecretsWOKeys); !slices.Equal(f, []string{"host-name", "proxy password"}) {
+		t.Errorf("the paths of the write-only secrets = %v in the plan, want the new one among them", f)
+	}
+	if !m.SecretsWODigests.IsUnknown() {
+		t.Errorf("the digests of the write-only secrets = %s in the plan, want them unknown", m.SecretsWODigests)
+	}
+	before := len(h.fr.Commands())
+	upd := h.update(added, created.State)
+	if upd.Diagnostics.HasError() {
+		t.Fatalf("Update(): %v", upd.Diagnostics)
+	}
+	if sent := h.fr.Commands()[before:]; !slices.Equal(sent, []string{"set system proxy password other-secret"}) {
+		t.Errorf("the router got %v, want the new secret alone", sent)
+	}
+	requirePlanned(t, plan.Plan, upd.State)
+	if strings.Contains(fmt.Sprintf("%#v", upd.State.Raw), "other-secret") {
+		t.Error("the new write-only secret is in the state")
+	}
+	read := h.read(upd.State)
+	if plan := h.modifyPlan(added, read.State); plan.Diagnostics.HasError() || !plan.Plan.Raw.Equal(read.State.Raw) {
+		t.Errorf("the plan after the new secret was sent is not the state: %v", plan.Diagnostics)
+	}
+}
+
+// The eternal plan: a key whose node the router already has. The refresh held
+// the node as foreign, and the plan promised to remove it; with the key in
+// secrets_wo the node is the resource's, the apply sets the value instead of
+// removing it, and the next plan is the state again.
+func TestPlanSendsANewKeyWhoseNodeIsThere(t *testing.T) {
+	h := newHarness(t, `{"system":{}}`, nil)
+	args := map[string]any{
+		"path":        "system",
+		"mode":        "subtree",
+		"secrets_wo":  map[string]string{"host-name": "one-secret"},
+		attrWOVersion: "1",
+	}
+	created := h.create(args)
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	if err := h.fr.Change([]vyosapi.Operation{{Op: "set", Path: []string{"system", "proxy", "port"}, Value: "8"}}); err != nil {
+		t.Fatalf("Change() error: %v", err)
+	}
+	read := h.read(created.State)
+	if f := strSet(modelOf(t, h.ctx, read.State).Foreign); !slices.Equal(f, []string{"proxy"}) {
+		t.Fatalf("foreign = %v after the refresh, want proxy alone: a node is named with what is under it", f)
+	}
+	added := map[string]any{
+		"path":        "system",
+		"mode":        "subtree",
+		"secrets_wo":  map[string]string{"host-name": "one-secret", "proxy port": "3128"},
+		attrWOVersion: "1",
+	}
+	plan := h.modifyPlan(added, read.State)
+	if plan.Diagnostics.HasError() || len(plan.Diagnostics.Warnings()) != 0 {
+		t.Fatalf("the plan of a new key says %v, want nothing: secrets_wo_keys shows it", plan.Diagnostics)
+	}
+	m := plannedOf(t, h.ctx, plan.Plan)
+	if f := strSet(m.Foreign); len(f) != 0 {
+		t.Errorf("the plan keeps %v as foreign, want the node the secret is set at kept", f)
+	}
+	before := len(h.fr.Commands())
+	upd := h.update(added, read.State)
+	if upd.Diagnostics.HasError() {
+		t.Fatalf("Update(): %v", upd.Diagnostics)
+	}
+	if sent := h.fr.Commands()[before:]; !slices.Equal(sent, []string{"set system proxy port 3128"}) {
+		t.Errorf("the router got %v, want the node set, not removed", sent)
+	}
+	requirePlanned(t, plan.Plan, upd.State)
+	if got := h.fr.show("system"); got != `{"host-name":"one-secret","proxy":{"port":"3128"}}` {
+		t.Errorf("the router has %s, want the node kept with the value from secrets_wo", got)
+	}
+	read = h.read(upd.State)
+	if plan := h.modifyPlan(added, read.State); plan.Diagnostics.HasError() || !plan.Plan.Raw.Equal(read.State.Raw) {
+		t.Errorf("the plan after the secret was sent is not the state: %v", plan.Diagnostics)
+	}
+}
+
+// A value that changed where it comes from is sent without a new
+// secrets_wo_version, and the plan warns of it, naming the node. The values
+// are in no plan and in no state.
+func TestPlanSendsANewValueWithoutANewVersion(t *testing.T) {
+	h := newHarness(t, `{"system":{}}`, nil)
+	args := map[string]any{
+		"path":        "system",
+		"secrets_wo":  map[string]string{"host-name": "one-secret"},
+		attrWOVersion: "1",
+	}
+	created := h.create(args)
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	newValue := map[string]any{
+		"path":        "system",
+		"secrets_wo":  map[string]string{"host-name": "fresh-from-vault"},
+		attrWOVersion: "1",
+	}
+	plan := h.modifyPlan(newValue, created.State)
+	const summary = `Write-only secrets under "system" will be set anew: host-name`
+	if w := plan.Diagnostics.Warnings(); plan.Diagnostics.HasError() || len(w) != 1 || w[0].Summary() != summary {
+		t.Fatalf("the plan of a new value says %s, want one warning %q", fmt.Sprint(plan.Diagnostics), summary)
+	}
+	m := plannedOf(t, h.ctx, plan.Plan)
+	if !m.SecretsWODigests.IsUnknown() {
+		t.Errorf("the digests of the write-only secrets = %s in the plan, want them unknown", m.SecretsWODigests)
+	}
+	for _, raw := range []fmt.Stringer{plan.Plan.Raw, created.State.Raw} {
+		if strings.Contains(fmt.Sprintf("%#v", raw), "fresh-from-vault") {
+			t.Error("the new value of the write-only secret is in the plan or in the state")
+		}
+	}
+	before := len(h.fr.Commands())
+	upd := h.update(newValue, created.State)
+	if upd.Diagnostics.HasError() {
+		t.Fatalf("Update(): %v", upd.Diagnostics)
+	}
+	if sent := h.fr.Commands()[before:]; !slices.Equal(sent, []string{"set system host-name fresh-from-vault"}) {
+		t.Errorf("the router got %v, want the new value alone", sent)
+	}
+	requirePlanned(t, plan.Plan, upd.State)
+	read := h.read(upd.State)
+	if plan := h.modifyPlan(newValue, read.State); plan.Diagnostics.HasError() || !plan.Plan.Raw.Equal(read.State.Raw) {
+		t.Errorf("the plan after the value was sent is not the state: %v", plan.Diagnostics)
+	}
+}
+
+// A key taken out of secrets_wo is a change of its own: the plan shows it in
+// secrets_wo_keys, and the apply takes the node away, with the digest. The
+// secrets that stay are not sent again.
+func TestPlanTakesAKeyOutOfSecretsWO(t *testing.T) {
+	h := newHarness(t, `{"system":{}}`, nil)
+	args := map[string]any{
+		"path":        "system",
+		"secrets_wo":  map[string]string{"host-name": "one-secret", "proxy password": "other-secret"},
+		attrWOVersion: "1",
+	}
+	created := h.create(args)
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	took := map[string]any{
+		"path":        "system",
+		"secrets_wo":  map[string]string{"host-name": "one-secret"},
+		attrWOVersion: "1",
+	}
+	plan := h.modifyPlan(took, created.State)
+	if plan.Diagnostics.HasError() || len(plan.Diagnostics.Warnings()) != 0 {
+		t.Fatalf("the plan of a taken-out key says %v, want nothing: secrets_wo_keys shows it", plan.Diagnostics)
+	}
+	m := plannedOf(t, h.ctx, plan.Plan)
+	if f := strSet(m.SecretsWOKeys); !slices.Equal(f, []string{"host-name"}) {
+		t.Errorf("the paths of the write-only secrets = %v in the plan, want the taken-out one gone", f)
+	}
+	before := len(h.fr.Commands())
+	upd := h.update(took, created.State)
+	if upd.Diagnostics.HasError() {
+		t.Fatalf("Update(): %v", upd.Diagnostics)
+	}
+	if sent := h.fr.Commands()[before:]; !slices.Equal(sent, []string{"delete system proxy password"}) {
+		t.Errorf("the router got %v, want the taken-out node taken alone", sent)
+	}
+	requirePlanned(t, plan.Plan, upd.State)
+	held := modelOf(t, h.ctx, upd.State)
+	if d := strMap(held.SecretsWODigests); len(d) != 1 || d["host-name"] == "" {
+		t.Errorf("the digests of the write-only secrets = %v, want the taken-out one gone", d)
+	}
+	if got := h.fr.show("system"); got != `{"host-name":"one-secret"}` {
+		t.Errorf("the router has %s, want the taken-out node gone", got)
+	}
+	read := h.read(upd.State)
+	if plan := h.modifyPlan(took, read.State); plan.Diagnostics.HasError() || !plan.Plan.Raw.Equal(read.State.Raw) {
+		t.Errorf("the plan after the node was taken is not the state: %v", plan.Diagnostics)
+	}
+}
+
+// A secret the router holds in a form this provider cannot check is left
+// alone while the digest says the router holds what it held: a new
+// secrets_wo_version is what sends it again.
+func TestPlanKeepsAnUncheckedSecretThatMatched(t *testing.T) {
+	const (
+		passwordNode = "login user admin authentication plaintext-password"
+		passwordInto = "login user admin authentication encrypted-password"
+		buried       = "a value of a kind this provider cannot tell from the secret"
+	)
+	h := newHarness(t, `{"system":{}}`, nil)
+	args := map[string]any{
+		"path":        "system",
+		"secrets_wo":  map[string]string{passwordNode: "one-secret"},
+		attrWOVersion: "1",
+	}
+	created := h.create(args)
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	if err := h.fr.Change([]vyosapi.Operation{
+		{Op: "delete", Path: []string{"system", "login", "user", "admin", "authentication", "plaintext-password"}},
+		{Op: "set", Path: []string{"system", "login", "user", "admin", "authentication", "encrypted-password"}, Value: buried},
+	}); err != nil {
+		t.Fatalf("Change() error: %v", err)
+	}
+	// The digest, made by hand for the test: of what the router holds now.
+	var held map[string]tftypes.Value
+	if err := created.State.Raw.As(&held); err != nil {
+		t.Fatalf("the state: %v", err)
+	}
+	without := make(map[string]tftypes.Value, len(held))
+	for k, v := range held {
+		without[k] = v
+	}
+	digests := h.sch.Type().TerraformType(h.ctx).(tftypes.Object).AttributeTypes[attrWODigests].(tftypes.Map)
+	without[attrWODigests] = tftypes.NewValue(digests, map[string]tftypes.Value{
+		passwordNode: tftypes.NewValue(tftypes.String, vyossecret.Digest(buried)),
+	})
+	state := tfsdk.State{Schema: h.sch, Raw: tftypes.NewValue(h.sch.Type().TerraformType(h.ctx), without)}
+
+	plan := h.modifyPlan(args, state)
+	if plan.Diagnostics.HasError() || len(plan.Diagnostics.Warnings()) != 0 || !plan.Plan.Raw.Equal(state.Raw) {
+		t.Fatalf("the plan over an unchecked secret that matched says %v, want the state", fmt.Sprint(plan.Diagnostics))
+	}
+	before := len(h.fr.Commands())
+	if upd := h.update(args, state); upd.Diagnostics.HasError() {
+		t.Fatalf("Update(): %v", upd.Diagnostics)
+	}
+	if sent := h.fr.Commands()[before:]; len(sent) != 0 {
+		t.Errorf("the router got %v, want nothing: a new secrets_wo_version is what sends it", sent)
+	}
+}
+
+// A value that is not known yet has nothing to be compared with: a new key is
+// known by its name alone, a recorded one is checked by its digests as they
+// were, and a whole map of secrets_wo that is not known yet leaves the plan
+// the state, with a silent router warned of.
+func TestPlanWaitsWithUnknownSecretValues(t *testing.T) {
+	h := newHarness(t, `{"system":{}}`, nil)
+	args := map[string]any{
+		"path":        "system",
+		"secrets_wo":  map[string]string{"host-name": "one-secret"},
+		attrWOVersion: "1",
+	}
+	created := h.create(args)
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	unknown := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	mixed := map[string]any{
+		"path":        "system",
+		"secrets_wo":  map[string]any{"host-name": "one-secret", "proxy password": unknown},
+		attrWOVersion: "1",
+	}
+	plan := h.modifyPlan(mixed, created.State)
+	if plan.Diagnostics.HasError() || len(plan.Diagnostics.Warnings()) != 0 {
+		t.Fatalf("the plan with an unknown value says %v, want nothing", plan.Diagnostics)
+	}
+	m := plannedOf(t, h.ctx, plan.Plan)
+	if f := strSet(m.SecretsWOKeys); !slices.Equal(f, []string{"host-name", "proxy password"}) {
+		t.Errorf("the paths of the write-only secrets = %v in the plan, want the new one among them", f)
+	}
+	if !m.SecretsWODigests.IsUnknown() {
+		t.Errorf("the digests of the write-only secrets = %s in the plan, want them unknown", m.SecretsWODigests)
+	}
+
+	// The whole map of secrets_wo is not known yet: the plan is the state.
+	woType := h.sch.Type().TerraformType(h.ctx).(tftypes.Object).AttributeTypes["secrets_wo"]
+	wholeUnknown := map[string]any{
+		"path":        "system",
+		"secrets_wo":  tftypes.NewValue(woType, tftypes.UnknownValue),
+		attrWOVersion: "1",
+	}
+	plan = h.modifyPlan(wholeUnknown, created.State)
+	if plan.Diagnostics.HasError() || len(plan.Diagnostics.Warnings()) != 0 || !plan.Plan.Raw.Equal(created.State.Raw) {
+		t.Fatalf("the plan with the whole map unknown says %v, want the state", fmt.Sprint(plan.Diagnostics))
+	}
+
+	// A router that cannot be read is warned of, not passed over in silence.
+	h.fr.srv.Close()
+	plan = h.modifyPlan(wholeUnknown, created.State)
+	if w := plan.Diagnostics.Warnings(); plan.Diagnostics.HasError() || len(w) != 1 ||
+		w[0].Summary() != "A write-only secret cannot be checked against the router" {
+		t.Errorf("the plan over a router that cannot be read says %s, want one warning", fmt.Sprint(plan.Diagnostics))
 	}
 }

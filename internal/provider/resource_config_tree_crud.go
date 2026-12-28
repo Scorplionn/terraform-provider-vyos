@@ -292,21 +292,103 @@ func (r *configTreeResource) ModifyPlan(ctx context.Context, req resource.Modify
 // leaves computed attributes unknown when the plan changes on its own; a
 // change of foreign's alone is not one yet, so secrets_wo_keys and
 // secrets_wo_digests are made unknown here.
+//
+// A description that changes can make more configuration foreign than the
+// state holds: the state's foreign was counted against the old description.
+// What the new one makes foreign is warned of; see warnOfNewForeign.
 func (r *configTreeResource) planForeign(ctx context.Context, req resource.ModifyPlanRequest, plan, state configTreeModel, resp *resource.ModifyPlanResponse) {
 	if plan.Mode.IsNull() || plan.Mode.IsUnknown() || plan.Mode.ValueString() != string(converge.Subtree) {
 		return
 	}
 	// An unknown foreign has nothing to take from; after the apply there is
 	// none, whatever it held.
-	if len(state.Foreign.Elements()) == 0 && !plan.Foreign.IsUnknown() {
+	if len(state.Foreign.Elements()) > 0 || plan.Foreign.IsUnknown() {
+		plan.Foreign = types.SetValueMust(types.StringType, []attr.Value{})
+		if changedAlone(req.Plan.Raw, req.State.Raw, attrForeign) {
+			plan.SecretsWOKeys = types.SetUnknown(types.StringType)
+			plan.SecretsWODigests = types.MapUnknown(types.StringType)
+		}
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	}
+	r.warnOfNewForeign(ctx, req, plan, state, resp)
+}
+
+// warnOfNewForeign warns of what a changed description makes foreign. The
+// state's foreign was counted against the description as it was: dropping a
+// line from ignore_keys, or changing the mode to subtree, has the apply count
+// against the new one and remove what it names — a typo would take a whole
+// section away with nothing in the plan to say of it. The router is read, and
+// what the new description makes foreign is named; what the state holds as
+// foreign is left out, the plan shows it going, and so is what the old
+// description declared, for that removal is the change of the configuration
+// itself, shown by the plan as the line it took away. It is a warning, not a
+// change of the plan: the plan is made of the refreshed state, and writing
+// what the router has now into it could diverge before the apply. What is
+// not known yet may declare any node, a router that cannot be read is the
+// apply's to name, and a description that has not changed makes nothing new.
+func (r *configTreeResource) warnOfNewForeign(ctx context.Context, req resource.ModifyPlanRequest, plan, state configTreeModel, resp *resource.ModifyPlanResponse) {
+	// What is not known yet may declare any node.
+	for _, v := range []attr.Value{plan.Values, plan.Lists, plan.Flags, plan.Declaration, plan.Secrets, plan.IgnoreKeys} {
+		if notKnownYet(ctx, v) {
+			return
+		}
+	}
+	var config configTreeModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() || notKnownYet(ctx, config.SecretsWO) {
 		return
 	}
-	plan.Foreign = types.SetValueMust(types.StringType, []attr.Value{})
-	if changedAlone(req.Plan.Raw, req.State.Raw, attrForeign) {
-		plan.SecretsWOKeys = types.SetUnknown(types.StringType)
-		plan.SecretsWODigests = types.MapUnknown(types.StringType)
+	same := plan.Mode.Equal(state.Mode) && plan.Values.Equal(state.Values) && plan.Lists.Equal(state.Lists) &&
+		plan.Flags.Equal(state.Flags) && plan.Declaration.Equal(state.Declaration) &&
+		plan.Secrets.Equal(state.Secrets) && plan.IgnoreKeys.Equal(state.IgnoreKeys)
+	if same {
+		return
 	}
-	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	// What is wrong with the description is said by validate and by the apply.
+	before, diags := r.declaration(state, types.MapNull(types.StringType))
+	if diags.HasError() {
+		return
+	}
+	spec, _, diags := r.checked(ctx, plan, config.SecretsWO)
+	if diags.HasError() {
+		return
+	}
+	facts, err := r.router.readSteadily(ctx, spec.Path)
+	if err != nil {
+		return
+	}
+	declared := map[string]bool{}
+	for k := range before.Values {
+		declared[k] = true
+	}
+	for k := range before.Lists {
+		declared[k] = true
+	}
+	for k := range before.Flags {
+		declared[k] = true
+	}
+	for _, k := range knownStrings(state.SecretsWOKeys) {
+		declared[k] = true
+	}
+	held := map[string]bool{}
+	for _, k := range knownStrings(state.Foreign) {
+		held[k] = true
+	}
+	var extra []string
+	for _, k := range foreignNodes(spec, facts, r.router.kindOf) {
+		if !held[k] && !declared[k] {
+			extra = append(extra, k)
+		}
+	}
+	if len(extra) == 0 {
+		return
+	}
+	resp.Diagnostics.AddWarning(
+		fmt.Sprintf("Applying this plan removes configuration the plan does not show: %s", named(extra)),
+		fmt.Sprintf("The description of the resource about %s has changed, and what is foreign under it is measured against the new one now: "+
+			"the apply removes the nodes above, and the plan does not show them removed. What the state holds as foreign goes as the plan shows it. "+
+			"If the removal is not meant, take back the change that made them foreign — in ignore_keys, in the declaration, or in mode.",
+			describePath(spec.Path)))
 }
 
 // changedAlone reports whether the plan is the state but for one attribute.
@@ -361,7 +443,7 @@ func (r *configTreeResource) warnForeignUnder(ctx context.Context, req resource.
 	resp.Diagnostics.AddWarning(
 		fmt.Sprintf("%s already has configuration that is not declared: %s", idFor(spec.Path), named(foreign)),
 		fmt.Sprintf("The router has the following under %s, which this resource does not declare. "+
-			"Creating it in subtree mode would remove it, so the apply refuses to: "+
+			"Creating it in subtree mode would remove it, so the apply refuses if it is still there: "+
 			"import the resource first to see the whole change in the plan.\n\n  terraform import vyos_config_tree.<name> %s\n\n  %s",
 			describePath(spec.Path), idFor(spec.Path), strings.Join(foreign, "\n  ")))
 }

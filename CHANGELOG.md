@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - What the router has under a `subtree` resource's path, and the resource does not declare, was written to the state as `foreign` and made no change in the plan: the plan said `No changes`, and the removal waited for a change of its own. `foreign` is a change of its own now: the plan shows it going, and the apply removes it. **The first plan after the upgrade may show removals: read it before the apply.** With that the only change, `secrets_wo_keys` and `secrets_wo_digests` are shown as known after apply, for the apply decides them. `foreign` holds node paths, and one can be a secret of its own, as the community of an SNMP server: the plan and the state show it. Found in 0.1.8.
+- A plan that changes the description of an existing `subtree` resource — its declaration, `ignore_keys`, or the mode — warns of the configuration the change makes foreign, naming the nodes: the apply removes it, and without the warning the plan would not show the removal. A line taken out of `ignore_keys`, or a change of the mode, measures what is under the path against the new description. Found in 0.1.8.
 
 ### Added
 

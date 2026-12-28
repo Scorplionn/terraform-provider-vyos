@@ -78,6 +78,9 @@ func TestPlanRemovesForeignNodes(t *testing.T) {
 	if plan.Diagnostics.HasError() {
 		t.Fatalf("the plan: %v", plan.Diagnostics)
 	}
+	if w := plan.Diagnostics.Warnings(); len(w) != 0 {
+		t.Errorf("the plan of an unchanged description says %v, want nothing: foreign is shown by the plan", w)
+	}
 	m := plannedOf(t, h.ctx, plan.Plan)
 	if f := strSet(m.Foreign); len(f) != 0 {
 		t.Errorf("the plan keeps %v as foreign, want the node removed", f)
@@ -397,21 +400,45 @@ func TestPlanWaitsToWarnOfForeign(t *testing.T) {
 		}
 	}
 
+	// On an existing resource: what is not known yet may declare anything,
+	// so a changed description says nothing of what it makes foreign.
+	h = newHarness(t, `{"vpn":{"ipsec":{}}}`, nil)
+	created := h.create(map[string]any{"path": "vpn", "mode": "subtree", "ignore_keys": []string{"ipsec"}})
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	plan := h.modifyPlan(map[string]any{"path": "vpn", "mode": "subtree", "values": map[string]any{"ipsec": unknown}}, created.State)
+	if said := fmt.Sprint(plan.Diagnostics); said != "[]" {
+		t.Errorf("with an unknown value on an existing resource, the plan says %s, want nothing", said)
+	}
+
 	// Without a router: tofu validate, or a configure deferred over unknown
 	// arguments.
 	h.res.router = nil
-	plan := h.modifyPlan(map[string]any{"path": "vpn", "mode": "subtree"}, h.nullState())
+	plan = h.modifyPlan(map[string]any{"path": "vpn", "mode": "subtree"}, h.nullState())
 	if said := fmt.Sprint(plan.Diagnostics); said != "[]" {
 		t.Errorf("without a router the plan says %s, want nothing", said)
 	}
 }
 
 // A router that cannot be read is not warned of at a create: the apply
-// reads again and says.
+// reads again and says. The same for a changed description on an existing
+// resource: what it makes foreign is the apply's to name.
 func TestPlanWarnsNothingOfASilentRouter(t *testing.T) {
 	h := newHarness(t, `{"vpn":{"bgp":{}}}`, nil)
 	h.fr.srv.Close()
 	plan := h.modifyPlan(map[string]any{"path": "vpn", "mode": "subtree"}, h.nullState())
+	if said := fmt.Sprint(plan.Diagnostics); said != "[]" {
+		t.Errorf("the plan says %s, want nothing", said)
+	}
+
+	h = newHarness(t, `{"vpn":{"ipsec":{}}}`, nil)
+	created := h.create(map[string]any{"path": "vpn", "mode": "subtree", "ignore_keys": []string{"ipsec"}})
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	h.fr.srv.Close()
+	plan = h.modifyPlan(map[string]any{"path": "vpn", "mode": "subtree"}, created.State)
 	if said := fmt.Sprint(plan.Diagnostics); said != "[]" {
 		t.Errorf("the plan says %s, want nothing", said)
 	}
@@ -474,6 +501,98 @@ func TestResourceGuard(t *testing.T) {
 	}
 	if got := h.fr.show("vpn"); got != held {
 		t.Errorf("the router has %s after destroy, want ignore_keys left alone", got)
+	}
+}
+
+// A description that changes can make more configuration foreign than the
+// state holds: the state's foreign was counted against the description as it
+// was. A typo in ignore_keys, or a change of the mode, would have the apply
+// remove a whole section with nothing in the plan to say of it, so the plan
+// warns, naming the nodes. What the state holds as foreign is the plan's to
+// show, and what the old description declared is the change itself.
+func TestPlanWarnsOfForeignAChangedDescriptionBrings(t *testing.T) {
+	h := newHarness(t, `{"vpn":{"ipsec":{}}}`, nil)
+	args := map[string]any{"path": "vpn", "mode": "subtree", "ignore_keys": []string{"ipsec"}}
+	created := h.create(args)
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	// The line the plan takes out of ignore_keys is all it shows of it; the
+	// warning names what the apply would remove because of it.
+	const summary = "Applying this plan removes configuration the plan does not show: ipsec"
+	plan := h.modifyPlan(map[string]any{"path": "vpn", "mode": "subtree"}, created.State)
+	w := plan.Diagnostics.Warnings()
+	if plan.Diagnostics.HasError() || len(w) != 1 || w[0].Summary() != summary {
+		t.Fatalf("the plan says %v, want one warning %q", plan.Diagnostics, summary)
+	}
+	if !strings.Contains(w[0].Detail(), "in ignore_keys, in the declaration, or in mode") {
+		t.Errorf("the warning does not say where to look:\n%s", w[0].Detail())
+	}
+
+	// What the state holds as foreign is named by the plan, not the warning.
+	if err := h.fr.Change([]vyosapi.Operation{{Op: "set", Path: []string{"vpn", "bgp"}}}); err != nil {
+		t.Fatalf("Change() error: %v", err)
+	}
+	read := h.read(created.State)
+	if f := strSet(modelOf(t, h.ctx, read.State).Foreign); !slices.Equal(f, []string{"bgp"}) {
+		t.Fatalf("foreign = %v after the refresh, want bgp alone", f)
+	}
+	plan = h.modifyPlan(map[string]any{"path": "vpn", "mode": "subtree"}, read.State)
+	if w := plan.Diagnostics.Warnings(); len(w) != 1 || w[0].Summary() != summary {
+		t.Fatalf("the plan says %v, want one warning of ipsec alone: bgp is named by foreign", plan.Diagnostics)
+	}
+	if f := strSet(plannedOf(t, h.ctx, plan.Plan).Foreign); len(f) != 0 {
+		t.Errorf("the plan keeps %v as foreign, want it removed", f)
+	}
+
+	// Changing the mode to subtree measures everything under the path
+	// against the declaration: what is not declared goes, and the plan says
+	// so before the apply does.
+	h = newHarness(t, systemStart, nil)
+	created = h.create(map[string]any{"path": "system", "values": map[string]string{"host-name": "r1"}})
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	plan = h.modifyPlan(map[string]any{"path": "system", "mode": "subtree", "values": map[string]string{"host-name": "r1"}}, created.State)
+	w = plan.Diagnostics.Warnings()
+	if plan.Diagnostics.HasError() || len(w) != 1 ||
+		w[0].Summary() != "Applying this plan removes configuration the plan does not show: domain-name, name-server" {
+		t.Fatalf("the plan of the mode change says %v, want one warning of domain-name and name-server", plan.Diagnostics)
+	}
+}
+
+// What the old description declared, the configuration gives up in the plan
+// itself, as the line it took away; a write-only secret given up without a
+// new version is taken by its kept path. Neither is warned of, and neither
+// is a description that has not changed.
+func TestPlanSaysNothingOfRemovalsTheConfigurationShows(t *testing.T) {
+	h := newHarness(t, `{"system":{"host-name":"vyos","domain-name":"example.net"}}`, nil)
+	created := h.create(map[string]any{
+		"path":   "system",
+		"mode":   "subtree",
+		"values": map[string]string{"host-name": "vyos", "domain-name": "example.net"},
+	})
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	plan := h.modifyPlan(map[string]any{"path": "system", "mode": "subtree", "values": map[string]string{"host-name": "vyos"}}, created.State)
+	if w := plan.Diagnostics.Warnings(); len(w) != 0 {
+		t.Errorf("the plan of a given-up declaration says %v, want nothing: the configuration shows the line", w)
+	}
+
+	h = newHarness(t, `{"system":{}}`, nil)
+	created = h.create(map[string]any{
+		"path":        "system",
+		"mode":        "subtree",
+		"secrets_wo":  map[string]string{"host-name": "one-secret"},
+		attrWOVersion: "1",
+	})
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	plan = h.modifyPlan(map[string]any{"path": "system", "mode": "subtree", attrWOVersion: "1"}, created.State)
+	if w := plan.Diagnostics.Warnings(); len(w) != 0 {
+		t.Errorf("the plan of a given-up write-only secret says %v, want nothing", w)
 	}
 }
 

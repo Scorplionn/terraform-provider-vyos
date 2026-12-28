@@ -120,6 +120,8 @@ resource "vyos_config_tree" "vpn" {
 }
 ```
 
+A plan that changes the description of an existing subtree resource — the declaration, `ignore_keys`, or the mode — warns when the change makes more configuration foreign, naming the nodes: the apply removes it, and the plan does not show the removal. A line taken out of `ignore_keys` shows itself in the plan, and what it brings down does not; the warning is where that is said. What the state already holds as `foreign` goes as the plan shows it.
+
 `foreign` holds paths, and a path can be a secret of its own, as the community of an SNMP server is the name of a node under `service snmp community`: the plan and the state show it.
 
 ### Secrets

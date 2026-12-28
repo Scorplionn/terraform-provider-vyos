@@ -357,28 +357,11 @@ func (r *configTreeResource) warnOfNewForeign(ctx context.Context, req resource.
 	if err != nil {
 		return
 	}
-	declared := map[string]bool{}
-	for k := range before.Values {
-		declared[k] = true
-	}
-	for k := range before.Lists {
-		declared[k] = true
-	}
-	for k := range before.Flags {
-		declared[k] = true
-	}
-	for _, k := range knownStrings(state.SecretsWOKeys) {
-		declared[k] = true
-	}
-	held := map[string]bool{}
-	for _, k := range knownStrings(state.Foreign) {
-		held[k] = true
-	}
-	var extra []string
-	for _, k := range foreignNodes(spec, facts, r.router.kindOf) {
-		if !held[k] && !declared[k] {
-			extra = append(extra, k)
-		}
+	// The nodes the secrets were set at are the old description's too.
+	before.WriteOnly = knownStrings(state.SecretsWOKeys)
+	extra, err := converge.Unshown(before, spec, knownStrings(state.Foreign), facts, r.router.kindOf)
+	if err != nil {
+		return
 	}
 	if len(extra) == 0 {
 		return
@@ -386,9 +369,9 @@ func (r *configTreeResource) warnOfNewForeign(ctx context.Context, req resource.
 	resp.Diagnostics.AddWarning(
 		fmt.Sprintf("Applying this plan removes configuration the plan does not show: %s", named(extra)),
 		fmt.Sprintf("The description of the resource about %s has changed, and what is foreign under it is measured against the new one now: "+
-			"the apply removes the nodes above, and the plan does not show them removed. What the state holds as foreign goes as the plan shows it. "+
-			"If the removal is not meant, take back the change that made them foreign — in ignore_keys, in the declaration, or in mode.",
-			describePath(spec.Path)))
+			"the apply removes the nodes below, and the plan does not show them removed. What the state holds as foreign goes as the plan shows it. "+
+			"If the removal is not meant, take back the change that made them foreign — in ignore_keys, in the declaration, or in mode.\n\n  %s",
+			describePath(spec.Path), strings.Join(extra, "\n  ")))
 }
 
 // changedAlone reports whether the plan is the state but for one attribute.

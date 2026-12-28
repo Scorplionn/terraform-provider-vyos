@@ -580,6 +580,22 @@ func TestPlanSaysNothingOfRemovalsTheConfigurationShows(t *testing.T) {
 		t.Errorf("the plan of a given-up declaration says %v, want nothing: the configuration shows the line", w)
 	}
 
+	// The same for a whole node given up: the removal is of the node above
+	// the declared one, which the declaration never named.
+	h = newHarness(t, `{"system":{"host-name":"vyos","proxy":{"port":"3128"}}}`, nil)
+	created = h.create(map[string]any{
+		"path":   "system",
+		"mode":   "subtree",
+		"values": map[string]string{"host-name": "vyos", "proxy port": "3128"},
+	})
+	if created.Diagnostics.HasError() {
+		t.Fatalf("Create(): %v", created.Diagnostics)
+	}
+	plan = h.modifyPlan(map[string]any{"path": "system", "mode": "subtree", "values": map[string]string{"host-name": "vyos"}}, created.State)
+	if w := plan.Diagnostics.Warnings(); len(w) != 0 {
+		t.Errorf("the plan of a given-up node says %v, want nothing: the configuration shows its lines", w)
+	}
+
 	h = newHarness(t, `{"system":{}}`, nil)
 	created = h.create(map[string]any{
 		"path":        "system",

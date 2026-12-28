@@ -522,6 +522,44 @@ func Observe(s Spec, f Facts, kindOf KindOf) (Observed, error) {
 	return o, nil
 }
 
+// Unshown returns, relative to Path, what an update from before to now
+// removes that neither the change of the description nor foreign, the nodes
+// already recorded as undeclared, shows: configuration before never declared,
+// having ignored it or left it alone in Declared mode. Whole nodes are
+// compared by what is under them, as a removal is planned at the topmost
+// node: of a rule whose every line was declared, only the rule is removed.
+func Unshown(before, now Spec, foreign []string, f Facts, kindOf KindOf) ([]string, error) {
+	// Everything before did not declare, ignored or not, whatever its mode.
+	before.Mode, before.Ignore = Subtree, nil
+	never, err := Observe(before, f, kindOf)
+	if err != nil {
+		return nil, err
+	}
+	removed, err := Observe(now, f, kindOf)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	add := func(k string) {
+		if !underAny(k, foreign) && !underAny(k, out) {
+			out = append(out, k)
+		}
+	}
+	for _, k := range removed.Foreign {
+		if underAny(k, never.Foreign) {
+			add(k)
+			continue
+		}
+		// The node was declared in part: name the parts that were not.
+		for _, n := range never.Foreign {
+			if strings.HasPrefix(n, k+" ") {
+				add(n)
+			}
+		}
+	}
+	return out, nil
+}
+
 // ListIsTag reports whether the node at k is a tag node, whose values are
 // nodes. The catalog decides; without it a node whose children are all
 // nodes counts as a tag node, a childless one as a multi node.

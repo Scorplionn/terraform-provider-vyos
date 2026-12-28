@@ -862,3 +862,63 @@ func TestUnshown(t *testing.T) {
 		})
 	}
 }
+
+// A password given under the other of its two names, plaintext-password or
+// encrypted-password: what the router holds is the new secret's, and taking
+// it away as the old one's would take it with every commit, without end.
+func TestUpdateKeepsAPasswordGivenUnderItsOtherName(t *testing.T) {
+	const (
+		plain = "user x authentication plaintext-password"
+		hash  = "user x authentication encrypted-password"
+	)
+	keys := map[string]string{"user x authentication public-keys me key": "AAAA"}
+	alone := `{"user":{"x":{"authentication":{"encrypted-password":"$6$a"}}}}`
+	beside := `{"user":{"x":{"authentication":{"encrypted-password":"$6$a","public-keys":{"me":{"key":"AAAA"}}}}}}`
+	path := []string{"system", "login"}
+	for _, mode := range []Mode{Subtree, Declared} {
+		for _, way := range [][2]string{{plain, hash}, {hash, plain}} {
+			for config, values := range map[string]map[string]string{alone: nil, beside: keys} {
+				before := Spec{Path: path, Mode: mode, Values: values, WriteOnly: []string{way[0]}}
+				now := Spec{Path: path, Mode: mode, Values: values, WriteOnly: []string{way[1]}, Drop: map[string]bool{way[0]: true}}
+				plan, err := Update(before, now, factsOf(t, "system login", config, nil), nil)
+				if err != nil {
+					t.Fatalf("Update() error: %v", err)
+				}
+				if !plan.Empty() {
+					t.Errorf("%s, from %q to %q over %s: %v, want nothing taken away", mode, way[0], way[1], config, commands(plan))
+				}
+			}
+		}
+		// Given up with nothing in its place, it goes as before.
+		before := Spec{Path: path, Mode: mode, Values: keys, WriteOnly: []string{plain}}
+		now := Spec{Path: path, Mode: mode, Values: keys, Drop: map[string]bool{plain: true}}
+		plan, err := Update(before, now, factsOf(t, "system login", beside, nil), nil)
+		if err != nil {
+			t.Fatalf("Update() error: %v", err)
+		}
+		if got := commands(plan); !slices.Equal(got, []string{"delete system login " + hash}) {
+			t.Errorf("%s: the password given up: %v, want its hash gone", mode, got)
+		}
+	}
+}
+
+// A write-only secret given up together with the node it is under: one
+// command takes both.
+func TestUpdateDeletesNothingUnderADeletedNode(t *testing.T) {
+	const secret = "id a key"
+	path := []string{"service", "https", "api", "keys"}
+	facts := factsOf(t, "service https api keys", `{"id":{"a":{"key":"SECRET"},"b":{"key":"OTHER"}}}`, nil)
+	before := Spec{Path: path, Lists: map[string][]string{"id": {"a"}}, WriteOnly: []string{secret}}
+	for mode, want := range map[Mode][]string{
+		Subtree:  {"delete service https api keys id"},
+		Declared: {"delete service https api keys id a"},
+	} {
+		plan, err := Update(before, Spec{Path: path, Mode: mode, Drop: map[string]bool{secret: true}}, facts, nil)
+		if err != nil {
+			t.Fatalf("Update() error: %v", err)
+		}
+		if got := commands(plan); !slices.Equal(got, want) {
+			t.Errorf("%s: Update() = %q, want %q", mode, got, want)
+		}
+	}
+}

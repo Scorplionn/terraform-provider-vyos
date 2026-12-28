@@ -350,19 +350,13 @@ func (r *configTreeResource) planForeign(ctx context.Context, req resource.Modif
 // plan as the line it took away. It is a warning, not a change of the plan:
 // the plan is made of the refreshed state, and writing what the router has
 // now into it could diverge before the apply. What is not known yet may
-// declare any node, and a description that has not changed makes nothing new.
+// declare any node. Called for a description that changed alone.
 func (r *configTreeResource) warnOfNewForeign(ctx context.Context, plan, state, config configTreeModel, facts converge.Facts, resp *resource.ModifyPlanResponse) {
 	// What is not known yet may declare any node.
 	for _, v := range []attr.Value{plan.Values, plan.Lists, plan.Flags, plan.Declaration, plan.Secrets, plan.IgnoreKeys, config.SecretsWO} {
 		if notKnownYet(ctx, v) {
 			return
 		}
-	}
-	same := plan.Mode.Equal(state.Mode) && plan.Values.Equal(state.Values) && plan.Lists.Equal(state.Lists) &&
-		plan.Flags.Equal(state.Flags) && plan.Declaration.Equal(state.Declaration) &&
-		plan.Secrets.Equal(state.Secrets) && plan.IgnoreKeys.Equal(state.IgnoreKeys)
-	if same {
-		return
 	}
 	// What is wrong with the description is said by validate and by the apply.
 	before, diags := r.declaration(state, types.MapNull(types.StringType))
@@ -407,6 +401,7 @@ func (r *configTreeResource) warnOfNewForeign(ctx context.Context, plan, state, 
 func (r *configTreeResource) planSecrets(ctx context.Context, plan *configTreeModel, state, config configTreeModel, base []string, facts converge.Facts, read bool, resp *resource.ModifyPlanResponse) {
 	configKeys := woPaths(config.SecretsWO)
 	stateKeys := knownStrings(state.SecretsWOKeys)
+	sort.Strings(stateKeys) // a set has no order, and woPaths sorts
 	if len(configKeys) == 0 && len(stateKeys) == 0 {
 		return
 	}

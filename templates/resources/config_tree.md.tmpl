@@ -128,7 +128,7 @@ A plan that changes the description of an existing subtree resource — the decl
 
 A value that must not be shown in a plan goes in `secrets`. It is still written to the state, and the router is asked whether it has it, as for any value: it is for what the router keeps as it was sent, such as the key of an API key, which the router shows as it is.
 
-A value that must not be written anywhere goes in `secrets_wo`. It is sent when the resource is created, whenever `secrets_wo_version` changes, and whenever the router does not hold what `secrets_wo` name, and never compared as values are. After the commit the router is checked all the same, and the resource reports success only when the router holds the secret:
+A value that must not be written anywhere goes in `secrets_wo`. It is sent when the resource is created, whenever `secrets_wo_version` changes, and whenever the router does not hold it. After the commit the router is checked all the same, and the resource reports success only when the router holds the secret:
 
 - **As it was sent**, when the router keeps the value as it is. That is how a VyOS router keeps most secrets, an IPsec pre-shared key or a WireGuard key among them: what is under the node has to be the value.
 - **As what the router makes of it**, where the commit takes the value away and puts a hash beside it. That is so for the password of a login user, where `plaintext-password` becomes `encrypted-password`, and for the passphrase of an SNMPv3 user, where it becomes a key of the router's `engineid`. The provider makes the hash again from the secret, with the salt or the engine identifier the router names, and compares the two.
@@ -137,11 +137,11 @@ Where the provider cannot tell what the router holds from the secret, a hash of 
 
 #### What is sent, and when
 
-Every plan compares `secrets_wo` with the router, and what differs is sent at the next apply, without a new `secrets_wo_version`: a key added, a value changed where it comes from, a secret changed on the router. After the apply the state holds the digests of what the router came to hold, and the plan after it is the configuration again.
+Every plan compares `secrets_wo` with the router, and what differs is sent at the next apply, without a new `secrets_wo_version`: a key added, a value changed where it comes from, a secret changed on the router. After the apply the state holds the digests of what the router came to hold, and the next plan has nothing to do.
 
 A secret changed on the router is set back from `secrets_wo`, and the plan warns of it, naming the node. If a value in the source changed between the plan and the apply, the new value is what is sent.
 
-`secrets_wo_version` stays: changing it sends everything again, and it is the way to send a secret the provider cannot check on the router — one the router holds in a form it cannot tell the value from, said in a warning after the commit. A node that `secrets_wo` no longer name is taken away when the secrets are next sent, and all of them when the resource is destroyed.
+`secrets_wo_version` stays: changing it sends everything again, and it is the way to send a secret the provider cannot check on the router — one the router holds in a form it cannot tell the value from, said in a warning after the commit. A node that `secrets_wo` no longer names is a change of its own: the plan shows it in `secrets_wo_keys`, and the apply takes it away. All of them go when the resource is destroyed.
 
 ```terraform
 resource "vyos_config_tree" "login" {
@@ -153,7 +153,8 @@ resource "vyos_config_tree" "login" {
 
   # The router replaces the password with a hash when it commits. The
   # provider checks that the hash is this password's, and keeps a digest of
-  # it: a plan fails if the password is changed on the router.
+  # it: a password changed on the router is set back at the next apply, and
+  # the plan warns of it.
   secrets_wo = {
     "user admin authentication plaintext-password" = "correct horse battery staple"
   }

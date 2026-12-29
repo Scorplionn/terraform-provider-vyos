@@ -111,7 +111,7 @@ func toDecl(r *router, spec converge.Spec) func(converge.Facts) (converge.Plan, 
 func TestRunWritesNothingToAMatchingRouter(t *testing.T) {
 	fr := newFakeRouter(t, `{"system":{"host-name":"r1","name-server":["9.9.9.9"]}}`)
 	r := newTestRouter(t, fr)
-	if _, _, err := r.run(context.Background(), systemDecl.Path, toDecl(r, systemDecl), nil); err != nil {
+	if _, _, err := r.run(context.Background(), systemDecl.Path, toDecl(r, systemDecl), nil, nil); err != nil {
 		t.Fatalf("run() error: %v", err)
 	}
 	if got := fr.Commands(); len(got) != 0 {
@@ -122,7 +122,7 @@ func TestRunWritesNothingToAMatchingRouter(t *testing.T) {
 func TestRunSendsOneCommitAndReadsBack(t *testing.T) {
 	fr := newFakeRouter(t, `{"system":{"host-name":"vyos"}}`)
 	r := newTestRouter(t, fr)
-	facts, _, err := r.run(context.Background(), systemDecl.Path, toDecl(r, systemDecl), nil)
+	facts, _, err := r.run(context.Background(), systemDecl.Path, toDecl(r, systemDecl), nil, nil)
 	if err != nil {
 		t.Fatalf("run() error: %v", err)
 	}
@@ -144,7 +144,7 @@ func TestRunReplansAfterALostCommit(t *testing.T) {
 	fr := newFakeRouter(t, `{"system":{"host-name":"vyos","name-server":["9.9.9.9"]}}`)
 	fr.DropNext(1)
 	r := newTestRouter(t, fr)
-	if _, _, err := r.run(context.Background(), systemDecl.Path, toDecl(r, systemDecl), nil); err != nil {
+	if _, _, err := r.run(context.Background(), systemDecl.Path, toDecl(r, systemDecl), nil, nil); err != nil {
 		t.Fatalf("run() error: %v", err)
 	}
 	if got := fr.show("system"); got != `{"host-name":"r1","name-server":["9.9.9.9"]}` {
@@ -161,7 +161,7 @@ func TestRunGivesUpWhenTheRouterNeverMatches(t *testing.T) {
 	fr := newFakeRouter(t, `{"system":{"host-name":"vyos"}}`)
 	fr.DropNext(100)
 	r := newTestRouter(t, fr)
-	_, _, err := r.run(context.Background(), systemDecl.Path, toDecl(r, systemDecl), nil)
+	_, _, err := r.run(context.Background(), systemDecl.Path, toDecl(r, systemDecl), nil, nil)
 	var not *NotConvergedError
 	if !errors.As(err, &not) || not.Attempts != maxAttempts-1 {
 		t.Fatalf("run() error = %v, want a NotConvergedError after %d commits", err, maxAttempts-1)
@@ -187,7 +187,7 @@ func TestRunRetriesOnlyWhatMayBeRetried(t *testing.T) {
 			fr := newFakeRouter(t, `{"system":{"host-name":"vyos"}}`)
 			fr.FailNext(1, tt.status)
 			r := newTestRouter(t, fr)
-			_, _, err := r.run(context.Background(), systemDecl.Path, toDecl(r, systemDecl), nil)
+			_, _, err := r.run(context.Background(), systemDecl.Path, toDecl(r, systemDecl), nil, nil)
 			if tt.wantErr == "" && err != nil {
 				t.Fatalf("run() error: %v", err)
 			}
@@ -215,7 +215,7 @@ func TestRunHoldsTheTurnWhileTheAPIRestarts(t *testing.T) {
 			return
 		}
 		defer unlock()
-		_, _, err = r.run(context.Background(), decl.Path, toDecl(r, decl), nil)
+		_, _, err = r.run(context.Background(), decl.Path, toDecl(r, decl), nil, nil)
 		done <- err
 	}()
 	waitFor(t, func() bool { return len(fr.Commands()) == 1 }, 2*time.Second)
@@ -253,7 +253,7 @@ func TestRunReadsBackOnlyOnceTheAPIReadsAgain(t *testing.T) {
 		t.Fatalf("lockWrite(): %v", err)
 	}
 	defer unlock()
-	if _, _, err := r.run(context.Background(), decl.Path, toDecl(r, decl), nil); err != nil {
+	if _, _, err := r.run(context.Background(), decl.Path, toDecl(r, decl), nil, nil); err != nil {
 		t.Fatalf("run() error: %v", err)
 	}
 	if got := fr.show("service https"); got != `{"api":{"keys":{"id":{"provider":{"key":"k"}}}},"port":"8443"}` {
@@ -277,7 +277,7 @@ func TestRunTellsOfAChangeItCannotReadBack(t *testing.T) {
 		t.Fatalf("KeyIsAt() error: %v", err)
 	}
 	r := newTestRouter(t, fr)
-	_, notice, err := r.run(context.Background(), apiKeysPath, toRemoval(r, apiKeysDecl), nil)
+	_, notice, err := r.run(context.Background(), apiKeysPath, toRemoval(r, apiKeysDecl), nil, nil)
 	if err != nil {
 		t.Fatalf("run() error: %v", err)
 	}
@@ -312,7 +312,7 @@ func TestRunFailsWhenTheKeyIsRefusedUnasked(t *testing.T) {
 	}()
 	r := newTestRouter(t, fr)
 	decl := converge.Spec{Path: []string{"service", "https"}, Values: map[string]string{"port": "8443"}}
-	_, notice, err := r.run(context.Background(), decl.Path, toDecl(r, decl), nil)
+	_, notice, err := r.run(context.Background(), decl.Path, toDecl(r, decl), nil, nil)
 	if notice != "" || !vyosapi.KeyRejected(err) {
 		t.Errorf("run() = %q, %v; want the refused key as an error and no notice", notice, err)
 	}
@@ -328,7 +328,7 @@ func TestRunSaysTheCommitMayBeRefusedBehindTheAnswer(t *testing.T) {
 	fr.KeepLastKey()
 	fr.HTTPSRestart(50*time.Millisecond, 0)
 	r := newTestRouter(t, fr)
-	_, _, err := r.run(context.Background(), apiKeysPath, toRemoval(r, apiKeysDecl), nil)
+	_, _, err := r.run(context.Background(), apiKeysPath, toRemoval(r, apiKeysDecl), nil, nil)
 	var not *NotConvergedError
 	if !errors.As(err, &not) || !not.Deferred {
 		t.Fatalf("run() error = %v, want a NotConvergedError about a deferred commit", err)
@@ -355,7 +355,7 @@ func TestTheLogSaysNoWriteOnlySecret(t *testing.T) {
 	plan := converge.Plan{Sets: []converge.Change{
 		{Operation: vyosapi.Operation{Op: "set", Path: []string{"system", "host-name"}, Value: "r1"}},
 	}}
-	got := fmt.Sprint(sent(1, plan, 1))
+	got := fmt.Sprint(sent(1, plan, 1, nil))
 	for _, want := range []string{"attempt:1", "set system host-name r1", "write-only secrets:1"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the log entry %s does not say %s", got, want)

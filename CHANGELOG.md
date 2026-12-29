@@ -4,6 +4,30 @@ All notable changes to the provider are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.9] - 2026-12-29
+
+### Fixed
+
+- What the router has under a `subtree` resource's path, and the resource does not declare, was written to the state as `foreign` and made no change in the plan: the plan said `No changes`, and the removal waited for a change of its own. `foreign` is a change of its own now: the plan shows it going, and the apply removes it. **The first plan after the upgrade may show removals: read it before the apply.** With that the only change, `secrets_wo_digests` is shown as known after apply, for the apply decides it. Found in 0.1.8.
+- A plan that changes the description of an existing `subtree` resource — its declaration, `ignore_keys`, or the mode — warns of the configuration the change makes foreign, naming the nodes: the apply removes it, and without the warning the plan would not show the removal. A line taken out of `ignore_keys`, or a change of the mode, measures what is under the path against the new description. Found in 0.1.8.
+- A key added to `secrets_wo` without a new `secrets_wo_version` was never sent, and nothing said so. In `subtree` mode, with the node on the router already, the state held it as `foreign` for good. Found in 0.1.8.
+- A password moved in `secrets_wo` from `encrypted-password` to `plaintext-password`, or in `declared` mode the other way, never settled: every commit set the new one and took away what the router held as the old one, and the apply failed with "the router still differs". Found in 0.1.8.
+
+### Changed
+
+- `secrets_wo` is compared with the router at every plan, and what differs is sent, without a new `secrets_wo_version`: a key added, a value changed where it comes from, a secret changed on the router. **A secret changed on the router no longer fails the plan: the plan warns, naming it, and the apply sets it back from `secrets_wo`. The first plan after the upgrade may show secrets that were changed without a new version: read it before the apply.** A new `secrets_wo_version` still sends them all, and is what sends a secret the provider cannot check on the router.
+- A key taken out of `secrets_wo` is a change of its own: the plan shows it in `secrets_wo_keys`, and the apply removes the node.
+
+### Added
+
+- A plan that creates a `subtree` resource over configuration the router already has warns of it, naming the nodes in its summary; the apply refuses, as before, and says how to import the resource first. The warning waits for values that are not known yet and for the router to answer.
+
+### Security
+
+- An import wrote every value under the path to `values`, secrets among them: an API key, a pre-shared key or the hash of a password was in the plan and in the state as open text. A secret is imported as a write-only one now: its path is in `secrets_wo_keys`, a digest in `secrets_wo_digests`, and the value nowhere. **If a resource with secrets was imported with an earlier version, look for them in the logs of its first plan and in the old versions of the state, and change them.** Found in 0.1.8.
+- The name of an SNMP community, which is a secret, is shown as `(sensitive value N)` in `foreign`, in warnings and in errors.
+- Errors and the log show `(sensitive value)` in place of what `secrets` and `secrets_wo` hold, also where the router repeats a value in its answer.
+
 ## [0.1.8] - 2026-12-22
 
 ### Security

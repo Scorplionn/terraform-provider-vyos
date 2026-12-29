@@ -13,7 +13,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -169,19 +168,26 @@ func (h *harness) modifyPlan(args map[string]any, state tfsdk.State) *resource.M
 	if err := state.Raw.As(&prior); err != nil {
 		h.t.Fatalf("the values of the state: %v", err)
 	}
+	// Computed attributes the configuration leaves out come from the state;
+	// of a resource that has no state yet there is nothing to take.
 	for name := range plan {
-		if h.sch.Attributes[name].IsComputed() {
-			// Of a resource that has no state yet there is nothing to take.
-			if v, ok := prior[name]; ok {
-				plan[name] = v
+		if given, set := args[name]; h.sch.Attributes[name].IsComputed() && (!set || given == nil) {
+			if held, ok := prior[name]; ok {
+				plan[name] = held
 			}
 		}
 	}
-	resp := &resource.ModifyPlanResponse{}
+	// The framework hands ModifyPlan the plan it has built, and reads the
+	// response's plan as the final one: write into the same value, or the
+	// changes made here would not reach the response.
+	planRaw := tftypes.NewValue(ty, plan)
+	resp := &resource.ModifyPlanResponse{
+		Plan: tfsdk.Plan{Schema: h.sch, Raw: planRaw},
+	}
 	h.res.ModifyPlan(h.ctx, resource.ModifyPlanRequest{
 		Config: tfsdk.Config{Schema: h.sch, Raw: h.configValue(args)},
 		State:  state,
-		Plan:   tfsdk.Plan{Schema: h.sch, Raw: tftypes.NewValue(ty, plan)},
+		Plan:   tfsdk.Plan{Schema: h.sch, Raw: planRaw},
 	}, resp)
 	return resp
 }
@@ -529,9 +535,8 @@ func TestResourceWriteOnlySecrets(t *testing.T) {
 		t.Errorf("the digests of the write-only secrets = %v, want one of host-name", d)
 	}
 
-	// The node was taken away; the value is unrecoverable, so plans and
-	// updates fail rather than write over it. A refresh goes on: an error
-	// there would stop the apply that changes the version to resend.
+	// The node was taken away: the plan warns, and the update sets the
+	// secret back without a new version, with the rest of the change.
 	state := created.State
 	if err := h.fr.Change([]vyosapi.Operation{{Op: "delete", Path: []string{"system", "host-name"}}}); err != nil {
 		t.Fatalf("Change() error: %v", err)
@@ -541,24 +546,33 @@ func TestResourceWriteOnlySecrets(t *testing.T) {
 		t.Errorf("a refresh over a changed secret fails: %v", read.Diagnostics)
 	}
 	args["values"] = map[string]string{"domain-name": "example.net"}
-	changedOnRouter(t, h.modifyPlan(args, state).Diagnostics, "host-name")
-	upd := h.update(args, state)
-	changedOnRouter(t, upd.Diagnostics, "host-name")
-	if sent := h.fr.Commands()[before:]; len(sent) != 0 {
-		t.Errorf("the router got %v, want nothing written over a changed secret", sent)
+	plan := h.modifyPlan(args, state)
+	if w := plan.Diagnostics.Warnings(); plan.Diagnostics.HasError() || len(w) != 1 ||
+		w[0].Summary() != `Write-only secrets under "system" were changed on the router and will be set again: host-name` {
+		t.Fatalf("the plan over a changed secret says %s, want one warning naming the node", fmt.Sprint(plan.Diagnostics))
 	}
+	upd := h.update(args, state)
+	if upd.Diagnostics.HasError() {
+		t.Fatalf("the update over a changed secret fails: %v", upd.Diagnostics)
+	}
+	if sent := h.fr.Commands()[before:]; !slices.Equal(sent, []string{"set system domain-name example.net", "set system host-name one-secret"}) {
+		t.Errorf("the router got %v, want the name and the secret set back", sent)
+	}
+	requirePlanned(t, plan.Plan, upd.State)
 
-	// A new version resends the secret; its plan goes through either way.
+	// A new version resends the secret, as it always did; its plan goes
+	// through either way.
 	args[attrWOVersion] = "2"
-	if plan := h.modifyPlan(args, state); plan.Diagnostics.HasError() {
+	if plan := h.modifyPlan(args, upd.State); plan.Diagnostics.HasError() {
 		t.Errorf("the plan that sends the secret again fails: %v", plan.Diagnostics)
 	}
-	upd = h.update(args, state)
+	before = len(h.fr.Commands())
+	upd = h.update(args, upd.State)
 	if upd.Diagnostics.HasError() {
 		t.Fatalf("Update(): %v", upd.Diagnostics)
 	}
-	if sent := h.fr.Commands()[before:]; !slices.Equal(sent, []string{"set system domain-name example.net", "set system host-name one-secret"}) {
-		t.Errorf("the router got %v, want the name and the secret sent again", sent)
+	if sent := h.fr.Commands()[before:]; !slices.Equal(sent, []string{"set system host-name one-secret"}) {
+		t.Errorf("the router got %v, want the secret sent again", sent)
 	}
 
 	// An undeclared secret goes at the next sending, by its kept path, unchecked.
@@ -625,20 +639,6 @@ func TestResourceSubtreeKeepsItsSecretAndEmptyFlags(t *testing.T) {
 	}
 	if f := strSet(modelOf(t, h.ctx, upd.State).Foreign); len(f) != 0 {
 		t.Errorf("foreign = %v, want none", f)
-	}
-}
-
-// changedOnRouter checks the changed-secret plan error and the way out it names.
-func changedOnRouter(t *testing.T, diags diag.Diagnostics, paths ...string) {
-	t.Helper()
-	if !diags.HasError() {
-		t.Fatalf("the run went on although a write-only secret was changed on the router: %v", diags)
-	}
-	text := fmt.Sprint(diags)
-	for _, want := range append([]string{"A write-only secret was changed on the router", "Change secrets_wo_version"}, paths...) {
-		if !strings.Contains(text, want) {
-			t.Errorf("the error does not say %q:\n%s", want, text)
-		}
 	}
 }
 
@@ -901,9 +901,19 @@ func TestResourceImport(t *testing.T) {
 	if !m.Path.IsNull() && m.Path.ValueString() != "" || m.ID.ValueString() != rootID {
 		t.Errorf("path %q, id %q", m.Path, m.ID)
 	}
-	// The fake's seeded API key is adopted as it is.
-	if v := strMap(m.Values); len(v) != 1 || v["service https api keys id provider key"] != "k" {
-		t.Errorf("values = %v, want the API key the fake authenticates with", v)
+	// The fake's seeded API key is a secret: its value is nowhere, its path
+	// is in secrets_wo_keys, and a digest of what the router holds is kept.
+	if v := strMap(m.Values); len(v) != 0 {
+		t.Errorf("values = %v, want none: the key is a secret", v)
+	}
+	if f := strSet(m.SecretsWOKeys); !slices.Equal(f, []string{"service https api keys id provider key"}) {
+		t.Errorf("secrets_wo_keys = %v, want the key's path", f)
+	}
+	if d := strMap(m.SecretsWODigests); len(d) != 1 || d["service https api keys id provider key"] == "" {
+		t.Errorf("secrets_wo_digests = %v, want one of the key", d)
+	}
+	if !m.SecretsWO.IsNull() || !m.SecretsWOVersion.IsNull() {
+		t.Errorf("secrets_wo %v, secrets_wo_version %v, want both null: nothing was sent", m.SecretsWO, m.SecretsWOVersion)
 	}
 	// interfaces dummy is a tag node; its bare value belongs to its list, not to flags.
 	if l := listMap(m.Lists); len(l) != 2 || len(l["interfaces dummy"]) != 1 || l["interfaces dummy"][0] != "dum0" || len(l["service https api keys id"]) != 1 || l["service https api keys id"][0] != "provider" {

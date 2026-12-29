@@ -47,6 +47,10 @@ func valueOf(ty tftypes.Type, v any) tftypes.Value {
 			for k, l := range vals {
 				out[k] = valueOf(t.ElementType, l)
 			}
+		case map[string]any:
+			for k, av := range vals {
+				out[k] = valueOf(t.ElementType, av)
+			}
 		default:
 			panic(fmt.Sprintf("a map wants a map of strings or of lists of strings, got %T", v))
 		}

@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/Scorplionn/terraform-provider-vyos/internal/catalog"
@@ -112,7 +113,8 @@ func (r *configTreeResource) Create(ctx context.Context, req resource.CreateRequ
 			resp.Diagnostics.AddError("Configuration is already there", fmt.Sprintf(
 				"The router has the following under %s, which this resource does not declare. Creating it in subtree mode would remove it. "+
 					"Import the resource first to see the whole change in the plan:\n\n  terraform import vyos_config_tree.<name> %s\n\n  %s",
-				describePath(spec.Path), idFor(spec.Path), strings.Join(foreign, "\n  ")))
+				describePath(spec.Path), idFor(spec.Path),
+				strings.Join(vyossecret.HideNames(catalog.JoinPath(spec.Path), foreign), "\n  ")))
 			return
 		}
 	}
@@ -120,7 +122,7 @@ func (r *configTreeResource) Create(ctx context.Context, req resource.CreateRequ
 	secret := newSecrets(once)
 	facts, notice, err := r.router.run(ctx, spec.Path, func(f converge.Facts) (converge.Plan, error) {
 		return converge.Diff(spec, f, r.router.kindOf)
-	}, secret)
+	}, secret, hiddenPaths(spec.Path, config))
 	if err != nil {
 		summary, detail := writeFailed(err)
 		resp.Diagnostics.AddError(summary, detail)
@@ -191,8 +193,10 @@ func (r *configTreeResource) Read(ctx context.Context, req resource.ReadRequest,
 		}
 		resp.Diagnostics.Append(resp.State.Set(ctx, adopted)...)
 		resp.Diagnostics.AddWarning("Imported as the router has it",
-			"The state now holds everything under the path as the router has it, in declared mode, and without secrets being told apart. "+
-				"Copy what the resource should own into the configuration, move secrets to secrets or secrets_wo, "+
+			"The state now holds everything under the path as the router has it, in declared mode. "+
+				"The values the router holds where a secret belongs, as the key of an API key or the hash of a password, are not in it: "+
+				"their paths are in secrets_wo_keys, and a digest of what the router holds, in secrets_wo_digests, as if they had been sent. "+
+				"Copy what the resource should own into the configuration, name the secrets in secrets_wo or secrets, "+
 				"and leave out what other resources own. The next plan shows exactly what that changes.")
 		return
 	}
@@ -220,48 +224,393 @@ func (r *configTreeResource) Read(ctx context.Context, req resource.ReadRequest,
 	resp.Diagnostics.Append(resp.State.Set(ctx, current)...)
 }
 
-// ModifyPlan fails a plan whose write-only secret digests no longer match
-// the router, naming the nodes; the state is left as it is. A plan that
-// changes secrets_wo_version goes through, as it resends the secrets and is
-// the way out. This runs before the apply as well as before the plan, so the
-// router is read here, not what Read saw.
+// ModifyPlan plans what the apply will do: the foreign nodes a subtree
+// resource removes, and the write-only secrets the router does not hold as
+// secrets_wo name them. What the plan cannot show — a secret changed on the
+// router, a value that changed where it comes from — is said in warnings,
+// naming the nodes and never the values. This runs before the apply as well
+// as before the plan, so the router is read here, not what Read saw; one
+// read serves everything below.
 func (r *configTreeResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	// A create or destroy comes with a null state or plan; nothing to check.
-	if r.router == nil || req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+	// Nothing is known without a router; a destroy has no plan.
+	if r.router == nil || req.Plan.Raw.IsNull() {
 		return
 	}
-	var plan, state configTreeModel
+	var plan configTreeModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// A resource being created has no state; what the router has under its
+	// path is said before the apply refuses over it.
+	if req.State.Raw.IsNull() {
+		r.warnForeignUnder(ctx, req, plan, resp)
+		return
+	}
+	var state, config configTreeModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	if state.Path.IsUnknown() || plan.Path.IsUnknown() {
 		return
 	}
-	if !plan.SecretsWOVersion.Equal(state.SecretsWOVersion) {
-		return
-	}
-	digests := knownStringMap(state.SecretsWODigests)
-	if len(digests) == 0 {
-		return
-	}
-	spec, diags := r.declaration(state, types.MapNull(types.StringType))
+	// Foreign is planned from the state alone.
+	r.planForeign(ctx, req, &plan, state, config, resp)
+
+	versionChanged := !plan.SecretsWOVersion.Equal(state.SecretsWOVersion)
+	changed := !plan.Mode.Equal(state.Mode) || !plan.Values.Equal(state.Values) ||
+		!plan.Lists.Equal(state.Lists) || !plan.Flags.Equal(state.Flags) ||
+		!plan.Declaration.Equal(state.Declaration) || !plan.Secrets.Equal(state.Secrets) ||
+		!plan.IgnoreKeys.Equal(state.IgnoreKeys)
+
+	// The router is read when something is measured against it: the
+	// description that changed, for the warning of what it makes foreign,
+	// and the secrets the state records, for what is to be sent again. A
+	// key that is new is known by its name alone, and a new
+	// secrets_wo_version sends everything without asking.
+	base, diags := pathParts(plan.Path)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	facts, err := r.router.readSteadily(ctx, spec.Path)
-	if err != nil {
-		// The update reads the router again before it writes, and says then.
-		resp.Diagnostics.AddWarning("A write-only secret cannot be checked against the router",
-			"The router's configuration could not be read, so whether a write-only secret was changed on the router is not known:\n"+err.Error()+
-				"\n\nThe apply checks again before it writes anything.")
+	digests := knownStringMap(state.SecretsWODigests)
+	recorded := false
+	if !versionChanged {
+		stateKeys := knownStrings(state.SecretsWOKeys)
+		for _, k := range woPaths(config.SecretsWO) {
+			if slices.Contains(stateKeys, k) {
+				recorded = true
+				break
+			}
+		}
+	}
+	read := changed || recorded || (!versionChanged && config.SecretsWO.IsUnknown() && len(digests) > 0)
+	var facts converge.Facts
+	if read {
+		var err error
+		facts, err = r.router.readSteadily(ctx, base)
+		if err != nil {
+			read = false
+			// The update reads the router again before it writes, and says then.
+			if !versionChanged && len(digests) > 0 {
+				resp.Diagnostics.AddWarning("A write-only secret cannot be checked against the router",
+					"The router's configuration could not be read, so whether a write-only secret was changed on the router is not known:\n"+err.Error()+
+						"\n\nThe apply checks again before it writes anything.")
+			}
+		}
+	}
+	if changed && read {
+		r.warnOfNewForeign(ctx, plan, state, config, facts, resp)
+	}
+	r.planSecrets(ctx, &plan, state, config, base, facts, read, resp)
+}
+
+// planForeign plans the removal of what the router has under a subtree
+// resource's path that the resource does not declare. The refresh wrote it
+// to the state, as foreign, and the next apply removes it: a plan is the
+// next apply, so foreign is planned empty. Left as the state has it, the
+// plan would be the state, have nothing to do, and the removal would wait
+// for a change of its own. Only the state is asked; the router is not read.
+//
+// With foreign the only change, the update still writes secrets_wo_keys from
+// the configuration, so the keys are planned as the configuration has them,
+// and the digests, which the apply decides, stay unknown. A map of
+// secrets_wo that is not known yet leaves both unknown.
+// The plan is a pointer: planForeign and planSecrets each write it back, and
+// both their changes are to reach the response.
+func (r *configTreeResource) planForeign(ctx context.Context, req resource.ModifyPlanRequest, plan *configTreeModel, state, config configTreeModel, resp *resource.ModifyPlanResponse) {
+	if plan.Mode.IsNull() || plan.Mode.IsUnknown() || plan.Mode.ValueString() != string(converge.Subtree) {
 		return
 	}
-	if gone := drifted(spec.Path, digests, facts); len(gone) > 0 {
-		secretChanged(&resp.Diagnostics, gone)
+	// An unknown foreign has nothing to take from; after the apply there is
+	// none, whatever it held.
+	if len(state.Foreign.Elements()) > 0 || plan.Foreign.IsUnknown() {
+		plan.Foreign = types.SetValueMust(types.StringType, []attr.Value{})
+		if changedAlone(req.Plan.Raw, req.State.Raw, attrForeign) {
+			if config.SecretsWO.IsUnknown() {
+				plan.SecretsWOKeys = types.SetUnknown(types.StringType)
+			} else {
+				var d diag.Diagnostics
+				plan.SecretsWOKeys, d = types.SetValueFrom(ctx, types.StringType, woPaths(config.SecretsWO))
+				resp.Diagnostics.Append(d...)
+			}
+			plan.SecretsWODigests = types.MapUnknown(types.StringType)
+		}
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 	}
+}
+
+// warnOfNewForeign warns of what a changed description makes foreign. The
+// state's foreign was counted against the description as it was: dropping a
+// line from ignore_keys, or changing the mode to subtree, has the apply count
+// against the new one and remove what it names — a typo would take a whole
+// section away with nothing in the plan to say of it. What the new
+// description makes foreign is named; what the state holds as foreign is left
+// out, the plan shows it going, and so is what the old description declared,
+// for that removal is the change of the configuration itself, shown by the
+// plan as the line it took away. It is a warning, not a change of the plan:
+// the plan is made of the refreshed state, and writing what the router has
+// now into it could diverge before the apply. What is not known yet may
+// declare any node. Called for a description that changed alone.
+func (r *configTreeResource) warnOfNewForeign(ctx context.Context, plan, state, config configTreeModel, facts converge.Facts, resp *resource.ModifyPlanResponse) {
+	// What is not known yet may declare any node.
+	for _, v := range []attr.Value{plan.Values, plan.Lists, plan.Flags, plan.Declaration, plan.Secrets, plan.IgnoreKeys, config.SecretsWO} {
+		if notKnownYet(ctx, v) {
+			return
+		}
+	}
+	// What is wrong with the description is said by validate and by the apply.
+	before, diags := r.declaration(state, types.MapNull(types.StringType))
+	if diags.HasError() {
+		return
+	}
+	spec, _, diags := r.checked(ctx, plan, config.SecretsWO)
+	if diags.HasError() {
+		return
+	}
+	// The nodes the secrets were set at are the old description's too.
+	before.WriteOnly = knownStrings(state.SecretsWOKeys)
+	// The state's foreign holds hidden names, and Unshown compares nodes by
+	// name: what is really foreign under the old description is observed
+	// again, by the same facts.
+	held, err := converge.Observe(before, facts, r.router.kindOf)
+	if err != nil {
+		return
+	}
+	extra, err := converge.Unshown(before, spec, held.Foreign, facts, r.router.kindOf)
+	if err != nil {
+		return
+	}
+	if len(extra) == 0 {
+		return
+	}
+	extra = vyossecret.HideNames(catalog.JoinPath(spec.Path), extra)
+	resp.Diagnostics.AddWarning(
+		fmt.Sprintf("Applying this plan removes configuration the plan does not show: %s", named(extra)),
+		fmt.Sprintf("The description of the resource about %s has changed, and what is foreign under it is measured against the new one now: "+
+			"the apply removes the nodes below, and the plan does not show them removed. What the state holds as foreign goes as the plan shows it. "+
+			"If the removal is not meant, take back the change that made them foreign — in ignore_keys, in the declaration, or in mode.\n\n  %s",
+			describePath(spec.Path), strings.Join(extra, "\n  ")))
+}
+
+// planSecrets plans the sending of write-only secrets: what the router does
+// not hold as secrets_wo name it is sent at the apply, without a new
+// secrets_wo_version, and the plan says so. The keys are planned as the
+// configuration has them, so a key added or taken out is a change of its own
+// the plan shows, and the digests, which the apply decides, are left unknown.
+// Why a secret is to be sent is said in warnings, naming the nodes and never
+// the values: the plan shows the digests only as a sensitive value, and by
+// that alone one cannot tell which secret it is about. A key that is new is
+// not warned of, for secrets_wo_keys shows it. A recorded secret whose value
+// is not known yet has nothing to be told from: its digests are checked as
+// they were, and the plan fails when the router holds something else. A map
+// of secrets_wo that is not known yet has nothing to compare with at all, and
+// only the digests are checked, as they were before. A router that cannot be
+// read has been warned of above; nothing is sent and nothing is said of why.
+func (r *configTreeResource) planSecrets(ctx context.Context, plan *configTreeModel, state, config configTreeModel, base []string, facts converge.Facts, read bool, resp *resource.ModifyPlanResponse) {
+	configKeys := woPaths(config.SecretsWO)
+	stateKeys := knownStrings(state.SecretsWOKeys)
+	sort.Strings(stateKeys) // a set has no order, and woPaths sorts
+	if len(configKeys) == 0 && len(stateKeys) == 0 {
+		return
+	}
+	versionChanged := !plan.SecretsWOVersion.Equal(state.SecretsWOVersion)
+	digests := knownStringMap(state.SecretsWODigests)
+
+	// The whole map of secrets_wo is not known yet: what the state keeps is
+	// only checked, as it was before these secrets were sent by the plan.
+	if config.SecretsWO.IsUnknown() {
+		if !versionChanged && read && len(digests) > 0 {
+			if gone := drifted(base, digests, facts); len(gone) > 0 {
+				secretChanged(&resp.Diagnostics, vyossecret.HideNames(catalog.JoinPath(base), gone))
+			}
+		}
+		return
+	}
+
+	values, unknown := map[string]string{}, map[string]bool{}
+	for k, v := range config.SecretsWO.Elements() {
+		s, isText := v.(types.String)
+		if !isText {
+			continue
+		}
+		switch {
+		case s.IsUnknown():
+			unknown[k] = true
+		case !s.IsNull():
+			values[k] = s.ValueString()
+		}
+	}
+	stateRecorded := map[string]bool{}
+	for _, k := range stateKeys {
+		stateRecorded[k] = true
+	}
+
+	due := versionChanged
+	var anew, onRouter []string
+	if !versionChanged {
+		// A recorded secret whose value is not known yet: the digests are
+		// checked as they were, and the plan fails when the router holds
+		// something else. Sending it again needs the value, and a new
+		// secrets_wo_version is where it is asked for.
+		var kept map[string]string
+		for k := range unknown {
+			if stateRecorded[k] {
+				if d, keptDigest := digests[k]; keptDigest {
+					if kept == nil {
+						kept = map[string]string{}
+					}
+					kept[k] = d
+				}
+			} else {
+				// A key that is new is known by its name alone.
+				due = true
+			}
+		}
+		if len(kept) > 0 && read {
+			if gone := drifted(base, kept, facts); len(gone) > 0 {
+				secretChanged(&resp.Diagnostics, vyossecret.HideNames(catalog.JoinPath(base), gone))
+				return
+			}
+		}
+		for _, k := range configKeys {
+			if !stateRecorded[k] {
+				// A key that is new is known by its name alone, and is not
+				// warned of: secrets_wo_keys shows it.
+				due = true
+				continue
+			}
+			value, known := values[k]
+			if !known || !read {
+				continue
+			}
+			parts, _ := catalog.SplitPath(k) // the configuration has been checked
+			abs := catalog.JoinPath(append(append([]string{}, base...), parts...))
+			v := vyossecret.Hold(abs, value, facts.Leaf)
+			d := digests[k]
+			if !vyossecret.Due(v, d) {
+				continue
+			}
+			due = true
+			// A secret the state never recorded a digest of is sent once,
+			// and says nothing: there is nothing to tell the reason by.
+			if d == "" {
+				continue
+			}
+			if matches, _ := vyossecret.DigestMatches(v.Shown, d); matches {
+				anew = append(anew, k)
+			} else {
+				onRouter = append(onRouter, k)
+			}
+		}
+	}
+
+	if due || !slices.Equal(configKeys, stateKeys) {
+		var d diag.Diagnostics
+		plan.SecretsWOKeys, d = types.SetValueFrom(ctx, types.StringType, configKeys)
+		resp.Diagnostics.Append(d...)
+		plan.SecretsWODigests = types.MapUnknown(types.StringType)
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	}
+	if len(anew) > 0 {
+		anew = vyossecret.HideNames(catalog.JoinPath(base), anew)
+		resp.Diagnostics.AddWarning(
+			fmt.Sprintf("Write-only secrets under %s will be set anew: %s", describePath(base), named(anew)),
+			fmt.Sprintf("The router holds what these write-only secrets held when they were last sent, and secrets_wo names other values now: "+
+				"the apply sends the new ones, without a new secrets_wo_version. The digests of what the router comes to hold are shown as known after apply.\n\n  %s",
+				strings.Join(anew, "\n  ")))
+	}
+	if len(onRouter) > 0 {
+		onRouter = vyossecret.HideNames(catalog.JoinPath(base), onRouter)
+		resp.Diagnostics.AddWarning(
+			fmt.Sprintf("Write-only secrets under %s were changed on the router and will be set again: %s", describePath(base), named(onRouter)),
+			fmt.Sprintf("Under these nodes the router holds something else than what this resource last set, or nothing at all. "+
+				"The apply sets them back from secrets_wo, and the plan warns of it instead of failing. "+
+				"To keep what was set on the router, name it in secrets_wo.\n\n  %s",
+				strings.Join(onRouter, "\n  ")))
+	}
+}
+
+// changedAlone reports whether the plan is the state but for one attribute.
+func changedAlone(plan, state tftypes.Value, attribute string) bool {
+	var planned, held map[string]tftypes.Value
+	if err := plan.As(&planned); err != nil {
+		return false
+	}
+	if err := state.As(&held); err != nil {
+		return false
+	}
+	for name, v := range planned {
+		if name != attribute && !v.Equal(held[name]) {
+			return false
+		}
+	}
+	return true
+}
+
+// warnForeignUnder warns of what a create in subtree mode would remove: the
+// apply refuses over it, and the plan is where that is seen first. Without
+// the router, with values not known yet, or with a router that cannot be
+// read, nothing is said: the apply checks again.
+func (r *configTreeResource) warnForeignUnder(ctx context.Context, req resource.ModifyPlanRequest, plan configTreeModel, resp *resource.ModifyPlanResponse) {
+	if plan.Mode.IsNull() || plan.Mode.IsUnknown() || plan.Mode.ValueString() != string(converge.Subtree) {
+		return
+	}
+	var config configTreeModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// What is not known yet may declare any node.
+	for _, v := range []attr.Value{plan.Path, plan.Values, plan.Lists, plan.Flags, plan.Declaration, plan.Secrets, plan.IgnoreKeys, config.SecretsWO} {
+		if notKnownYet(ctx, v) {
+			return
+		}
+	}
+	// What is wrong with the declaration is said by validate and by the apply.
+	spec, _, diags := r.checked(ctx, plan, config.SecretsWO)
+	if diags.HasError() {
+		return
+	}
+	facts, err := r.router.readSteadily(ctx, spec.Path)
+	if err != nil {
+		return
+	}
+	foreign := foreignNodes(spec, facts, r.router.kindOf)
+	if len(foreign) == 0 {
+		return
+	}
+	foreign = vyossecret.HideNames(catalog.JoinPath(spec.Path), foreign)
+	resp.Diagnostics.AddWarning(
+		fmt.Sprintf("%s already has configuration that is not declared: %s", idFor(spec.Path), named(foreign)),
+		fmt.Sprintf("The router has the following under %s, which this resource does not declare. "+
+			"Creating it in subtree mode would remove it, so the apply refuses if it is still there: "+
+			"import the resource first to see the whole change in the plan.\n\n  terraform import vyos_config_tree.<name> %s\n\n  %s",
+			describePath(spec.Path), idFor(spec.Path), strings.Join(foreign, "\n  ")))
+}
+
+// named lists nodes for a summary: the first by name, then how many more
+// there are. The detail says them all.
+func named(nodes []string) string {
+	const shown = 10
+	if len(nodes) <= shown {
+		return strings.Join(nodes, ", ")
+	}
+	return fmt.Sprintf("%s, and %d more", strings.Join(nodes[:shown], ", "), len(nodes)-shown)
+}
+
+// notKnownYet reports whether any value under v is unknown, as one is that
+// comes from a resource not applied yet.
+func notKnownYet(ctx context.Context, v attr.Value) bool {
+	raw, _ := v.ToTerraformValue(ctx)
+	unknown := false
+	_ = tftypes.Walk(raw, func(_ *tftypes.AttributePath, v tftypes.Value) (bool, error) {
+		unknown = unknown || !v.IsKnown()
+		return true, nil
+	})
+	return unknown
 }
 
 func (r *configTreeResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -275,30 +624,17 @@ func (r *configTreeResource) Update(ctx context.Context, req resource.UpdateRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// Write-only secrets are sent only when secrets_wo_version changes; then
-	// the ones no longer declared go, by the paths the state kept.
-	wo, sent := types.MapNull(types.StringType), false
-	if !plan.SecretsWOVersion.Equal(state.SecretsWOVersion) {
-		wo, sent = config.SecretsWO, true
-	}
-	spec, once, diags := r.checked(ctx, plan, wo)
+	// Every write-only key is the resource's, sent now or not: in subtree
+	// mode a secret that is not sent would otherwise be foreign, and removed
+	// with what is under it.
+	spec, once, diags := r.checked(ctx, plan, config.SecretsWO)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// What is declared now, sent or not, is what given-up secrets are told apart from.
-	if !sent {
-		spec.WriteOnly = woPaths(config.SecretsWO)
-	}
-	kept := knownStrings(state.SecretsWOKeys)
+	// The keys no longer declared go, by the paths the state kept.
 	dropped := noLongerWO(state.SecretsWOKeys, config.SecretsWO)
 	spec.Drop = dropped
-	if sent {
-		kept = woPaths(config.SecretsWO)
-	} else {
-		// The dropped paths are stale in the state; the nodes go and none is kept.
-		kept = slices.DeleteFunc(kept, func(p string) bool { return dropped[p] })
-	}
 	// The nodes the resource gave up go off the router with this update, in the same commit.
 	before, diags := r.declaration(state, types.MapNull(types.StringType))
 	resp.Diagnostics.Append(diags...)
@@ -314,22 +650,25 @@ func (r *configTreeResource) Update(ctx context.Context, req resource.UpdateRequ
 	}
 	defer unlock()
 
-	secret := newSecrets(once)
-	// Digests are rechecked right before the first write: the router may have
-	// changed since the plan, and an apply may run without a plan of its own.
-	// Nothing is written over a changed secret.
-	digests := carried(knownStringMap(state.SecretsWODigests), spec.Path, secret, dropped)
-	if before, err := r.router.readSteadily(ctx, spec.Path); err != nil {
+	// What is sent is decided by the router now, not by the plan of the
+	// secrets: both the router and the values may have changed since. A new
+	// secrets_wo_version sends everything.
+	beforeFacts, err := r.router.readSteadily(ctx, spec.Path)
+	if err != nil {
 		resp.Diagnostics.AddError("Cannot read the router's configuration", err.Error())
 		return
-	} else if gone := drifted(spec.Path, digests, before); len(gone) > 0 {
-		secretChanged(&resp.Diagnostics, gone)
-		return
 	}
+	if plan.SecretsWOVersion.Equal(state.SecretsWOVersion) {
+		once = dueSecrets(spec.Path, once, knownStringMap(state.SecretsWODigests), beforeFacts)
+	}
+	secret := newSecrets(once)
+	// Digests are carried for the secrets that stay as they are, and made
+	// anew for those sent.
+	digests := carried(knownStringMap(state.SecretsWODigests), spec.Path, secret, dropped)
 
 	facts, notice, err := r.router.run(ctx, spec.Path, func(f converge.Facts) (converge.Plan, error) {
 		return converge.Update(before, spec, f, r.router.kindOf)
-	}, secret)
+	}, secret, hiddenPaths(spec.Path, config))
 	if err != nil {
 		summary, detail := writeFailed(err)
 		resp.Diagnostics.AddError(summary, detail)
@@ -347,13 +686,44 @@ func (r *configTreeResource) Update(ctx context.Context, req resource.UpdateRequ
 		current, d = r.observed(ctx, plan, spec, facts)
 		resp.Diagnostics.Append(d...)
 	}
-	keepWO(ctx, &current, kept, &resp.Diagnostics)
+	// The keys are written as the configuration has them, so the plan's
+	// secrets_wo_keys, which is the configuration's, matches the state.
+	keepWO(ctx, &current, woPaths(config.SecretsWO), &resp.Diagnostics)
 	keepDigests(ctx, &current, digests, &resp.Diagnostics)
 	r.unchecked(ctx, spec.Path, secret, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, current)...)
+}
+
+// dueSecrets picks the write-only secret commands the router is to receive:
+// those it does not hold as the state recorded, by Due. The commands are the
+// ones the configuration makes, in the order checked made them.
+func dueSecrets(base []string, once []vyosapi.Operation, digests map[string]string, facts converge.Facts) []vyosapi.Operation {
+	var out []vyosapi.Operation
+	for _, op := range once {
+		rel := relativePath(base, catalog.JoinPath(op.Path))
+		if vyossecret.Due(vyossecret.Hold(catalog.JoinPath(op.Path), op.Value, facts.Leaf), digests[rel]) {
+			out = append(out, op)
+		}
+	}
+	return out
+}
+
+// hiddenPaths is the absolute paths whose commands carry a secret: those
+// declared in secrets, and the write-only ones. Their values are not shown
+// in the log or in an error.
+func hiddenPaths(base []string, config configTreeModel) map[string]bool {
+	hidden := map[string]bool{}
+	for _, m := range []types.Map{config.Secrets, config.SecretsWO} {
+		for k := range knownStringMap(m) {
+			if parts, err := catalog.SplitPath(k); err == nil {
+				hidden[catalog.JoinPath(append(append([]string{}, base...), parts...))] = true
+			}
+		}
+	}
+	return hidden
 }
 
 // woPaths are the paths of the write-only secrets, sorted.
@@ -420,7 +790,7 @@ func (r *configTreeResource) Delete(ctx context.Context, req resource.DeleteRequ
 
 	_, notice, err := r.router.run(ctx, spec.Path, func(f converge.Facts) (converge.Plan, error) {
 		return converge.Removal(spec, f, r.router.kindOf)
-	}, nil)
+	}, nil, nil)
 	if err != nil {
 		summary, detail := writeFailed(err)
 		resp.Diagnostics.AddError(summary, detail)
@@ -498,14 +868,21 @@ func (r *configTreeResource) unchecked(ctx context.Context, base []string, wo *s
 	if wo == nil {
 		return
 	}
-	var said []string
+	var rel, said []string
 	for _, v := range wo.held {
 		if v.State == vyossecret.Unchecked {
-			said = append(said, relativePath(base, v.Path)+": "+v.Note)
+			p := relativePath(base, v.Path)
+			rel = append(rel, p)
+			said = append(said, p+": "+v.Note)
 		}
 	}
-	if len(said) == 0 {
+	if len(rel) == 0 {
 		return
+	}
+	// A node's name that is a secret itself is shown numbered.
+	shown := vyossecret.HideNames(catalog.JoinPath(base), rel)
+	for i, p := range rel {
+		said[i] = strings.Replace(said[i], p+": ", shown[i]+": ", 1)
 	}
 	tflog.Warn(ctx, "a write-only secret is not checked against the router", map[string]any{"nodes": said})
 	diags.AddWarning("A write-only secret is not checked against the router", fmt.Sprintf(
@@ -581,7 +958,10 @@ func (r *configTreeResource) observed(ctx context.Context, m configTreeModel, sp
 		out.Declaration, d = r.observedDeclaration(ctx, m.Declaration, spec.Path, o)
 		diags.Append(d...)
 	}
-	out.Foreign, d = types.SetValueFrom(ctx, types.StringType, append([]string{}, o.Foreign...))
+	// The names of the nodes that are secrets themselves, as an SNMP
+	// community, are not shown: they are numbered instead.
+	out.Foreign, d = types.SetValueFrom(ctx, types.StringType,
+		vyossecret.HideNames(catalog.JoinPath(spec.Path), append([]string{}, o.Foreign...)))
 	diags.Append(d...)
 	out.SecretsWO = types.MapNull(types.StringType)
 	return out, diags
@@ -640,9 +1020,19 @@ func (r *configTreeResource) observedDeclaration(ctx context.Context, m types.Ma
 func adoptedModel(ctx context.Context, p []string, f converge.Facts, kindOf converge.KindOf) (configTreeModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	values, lists := map[string]string{}, map[string][]string{}
-	var flags []string
-	f.EachLeaf(func(k, v string) { values[relativePath(p, k)] = v })
+	// The leaves that hold secrets are imported as write-only ones: their
+	// paths are recorded, with a digest of what the router holds, and the
+	// values are kept nowhere.
+	wo := map[string]string{}
+	f.EachLeaf(func(k, v string) {
+		if vyossecret.IsSecret(k) {
+			wo[relativePath(p, k)] = v
+			return
+		}
+		values[relativePath(p, k)] = v
+	})
 	f.EachMulti(func(k string, vs []string) { lists[relativePath(p, k)] = vs })
+	var flags []string
 	tags := map[string]bool{}
 	f.EachObject(func(k string, keys []string) {
 		if converge.ListIsTag(k, f, kindOf) {
@@ -677,10 +1067,19 @@ func adoptedModel(ctx context.Context, p []string, f converge.Facts, kindOf conv
 		IgnoreKeys:       types.SetNull(types.StringType),
 	}
 	var d diag.Diagnostics
-	// A write-only secret has nothing on the router to read; none is recorded.
-	m.SecretsWOKeys, d = types.SetValueFrom(ctx, types.StringType, []string{})
+	// The secrets are recorded as if they had been sent: their paths are
+	// kept, and a digest of what the router holds, so that every later plan
+	// tells whether the router still holds them.
+	woKeys := make([]string, 0, len(wo))
+	digests := map[string]string{}
+	for rel, v := range wo {
+		woKeys = append(woKeys, rel)
+		digests[rel] = vyossecret.Digest(v)
+	}
+	sort.Strings(woKeys)
+	m.SecretsWOKeys, d = types.SetValueFrom(ctx, types.StringType, woKeys)
 	diags.Append(d...)
-	m.SecretsWODigests, d = types.MapValueFrom(ctx, types.StringType, map[string]string{})
+	m.SecretsWODigests, d = types.MapValueFrom(ctx, types.StringType, digests)
 	diags.Append(d...)
 	if len(values) > 0 {
 		m.Values, d = types.MapValueFrom(ctx, types.StringType, values)
@@ -734,7 +1133,7 @@ func writeFailed(err error) (summary, detail string) {
 		}
 		return "The router does not match the declaration after writing",
 			not.Error() + "\n\nThe router accepted the commands and still shows a difference. A value that VyOS rewrites or drops " +
-				"when it commits can never be found as it was declared; such a value belongs in secrets_wo, which is not compared. " +
+				"when it commits can never be found as it was declared; such a value belongs in secrets_wo, which the provider compares with the router at every plan and sets anew where they differ. " +
 				"Anything else the router refuses is said in its own words above."
 	}
 	var unheld *SecretNotHeldError

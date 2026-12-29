@@ -90,7 +90,7 @@ resource "vyos_config_tree" "wan_addresses" {
 
 ### Everything under a path
 
-With `mode = "subtree"` the resource owns everything under `path`, and what it does not declare, and does not ignore, is removed. Creating such a resource over configuration the router already has is refused, since creating it would remove it: import the resource first, and the plan shows the whole change. The whole configuration cannot be owned in subtree mode: taking such a resource away would take the API's keys off the router with everything else, and with them the way back in.
+With `mode = "subtree"` the resource owns everything under `path`, and what it does not declare, and does not ignore, is removed. What appears there that the resource does not declare — set by hand, by a script, or left by a resource that is gone — is written to the state by the refresh, as `foreign`, and the plan shows it as a change, to be read before the apply; the apply removes it. A plan that creates such a resource over configuration the router already has warns of it, naming the nodes, and the apply refuses, since creating it would remove it: import the resource first, and the plan shows the whole change. The whole configuration cannot be owned in subtree mode: taking such a resource away would take the API's keys off the router with everything else, and with them the way back in.
 
 ```terraform
 resource "vyos_config_tree" "syslog" {
@@ -109,24 +109,39 @@ resource "vyos_config_tree" "syslog" {
 }
 ```
 
+A subtree resource that declares nothing keeps a section clean: whatever appears under its path goes, save what other resources own, named in `ignore_keys`.
+
+```terraform
+resource "vyos_config_tree" "vpn" {
+  path = "vpn"
+  mode = "subtree"
+
+  ignore_keys = ["ipsec"]  # vyos_config_tree.ipsec
+}
+```
+
+A plan that changes the description of an existing subtree resource — the declaration, `ignore_keys`, or the mode — warns when the change makes more configuration foreign, naming the nodes: the apply removes it, and the plan does not show the removal. A line taken out of `ignore_keys` shows itself in the plan, and what it brings down does not; the warning is where that is said. What the state already holds as `foreign` goes as the plan shows it.
+
+`foreign` holds paths, and a path can be a secret of its own, as the community of an SNMP server is the name of a node under `service snmp community`: such a name is shown as `(sensitive value N)`, one number per name, in `foreign`, in warnings and in errors.
+
 ### Secrets
 
 A value that must not be shown in a plan goes in `secrets`. It is still written to the state, and the router is asked whether it has it, as for any value: it is for what the router keeps as it was sent, such as the key of an API key, which the router shows as it is.
 
-A value that must not be written anywhere goes in `secrets_wo`. It is sent when the resource is created and whenever `secrets_wo_version` changes, and never compared as values are. After the commit the router is checked all the same, and the resource reports success only when the router holds the secret:
+A value that must not be written anywhere goes in `secrets_wo`. It is sent when the resource is created, whenever `secrets_wo_version` changes, and whenever the router does not hold it. After the commit the router is checked all the same, and the resource reports success only when the router holds the secret:
 
 - **As it was sent**, when the router keeps the value as it is. That is how a VyOS router keeps most secrets, an IPsec pre-shared key or a WireGuard key among them: what is under the node has to be the value.
 - **As what the router makes of it**, where the commit takes the value away and puts a hash beside it. That is so for the password of a login user, where `plaintext-password` becomes `encrypted-password`, and for the passphrase of an SNMPv3 user, where it becomes a key of the router's `engineid`. The provider makes the hash again from the secret, with the salt or the engine identifier the router names, and compares the two.
 
 Where the provider cannot tell what the router holds from the secret, a hash of a kind it does not know, it says so in a warning, and checks only that the router goes on holding it.
 
-#### A secret changed on the router
+#### What is sent, and when
 
-Of every `secrets_wo` value the state keeps a digest of what the router came to hold (`secrets_wo_digests`), and nothing of the value. Every later plan checks the router against these digests, and fails with `A write-only secret was changed on the router` when a value was changed on the router, by hand or by anything else, naming the nodes.
+Every plan compares `secrets_wo` with the router, and what differs is sent at the next apply, without a new `secrets_wo_version`: a key added, a value changed where it comes from, a secret changed on the router. After the apply the state holds the digests of what the router came to hold, and the next plan has nothing to do.
 
-The value is in no state, so it cannot be sent again from what the provider has. Change `secrets_wo_version` to have the secrets sent again: with the value the router is to hold, or, to keep what was changed by hand, with the value the router holds now. Any plan sees it, made with a refresh or without one; only a refresh-only plan (`-refresh-only`) does not, for it changes nothing and asks nothing of the provider beyond the refresh. An apply that sends no secret is refused before it writes anything.
+A secret changed on the router is set back from `secrets_wo`, and the plan warns of it, naming the node. If a value in the source changed between the plan and the apply, the new value is what is sent.
 
-Change `secrets_wo_version` whenever `secrets_wo` change, whether a value did or a node was left out. Of a `secrets_wo` value the state keeps its path (`secrets_wo_keys`) and that digest: a node that `secrets_wo` no longer names is taken away when the secrets are next sent, and all of them when the resource is destroyed.
+`secrets_wo_version` stays: changing it sends everything again, and it is the way to send a secret the provider cannot check on the router — one the router holds in a form it cannot tell the value from, said in a warning after the commit. A node that `secrets_wo` no longer names is a change of its own: the plan shows it in `secrets_wo_keys`, and the apply takes it away. All of them go when the resource is destroyed.
 
 ```terraform
 resource "vyos_config_tree" "login" {
@@ -138,7 +153,8 @@ resource "vyos_config_tree" "login" {
 
   # The router replaces the password with a hash when it commits. The
   # provider checks that the hash is this password's, and keeps a digest of
-  # it: a plan fails if the password is changed on the router.
+  # it: a password changed on the router is set back at the next apply, and
+  # the plan warns of it.
   secrets_wo = {
     "user admin authentication plaintext-password" = "correct horse battery staple"
   }
@@ -217,6 +233,10 @@ The earlier provider's `vyos_config_block_tree` and `vyos_config` are accepted; 
 
 A resource is imported by its path. The state then holds everything the router has under the path, as the router has it: copy what the resource should own into the configuration, and the next plan shows what that changes. The router has to have configuration under the path: an ID the router has nothing under is refused.
 
+The leaves that hold secrets — the key of an API key, a pre-shared key, the hash of a password — are imported as write-only ones: their paths are in `secrets_wo_keys`, a digest of what the router holds is in `secrets_wo_digests`, and their values are in neither the plan nor the state. Name them in `secrets_wo` (the value the router is to hold, which it keeps as it was sent or rewrites when it commits) or in `secrets` (a value that is all right to keep in the state), and nothing is sent where the router already holds what is named. A secret that stays un-named goes off the router at the next apply, and all of them go with the resource when it is destroyed.
+
+The name of an SNMP community is a secret of its own: in `foreign`, in warnings and in errors it is shown as `(sensitive value N)`, one number per name. What the provider takes for a secret is its own list of the nodes; a secret declared in `values`, `lists` or `declaration` is shown as what it is, and a community imported together with its tag node is one of the tag node's values in `lists` — it is seen there, as are the keys of WEP, which a node with several values holds.
+
 ```
 terraform import vyos_config_tree.system system
 ```
@@ -240,15 +260,15 @@ The ID `root` is the resource about the whole configuration, whose path is the e
 - `lists` (Map of Set of String) Paths are relative to `path` and written the way the CLI shows them. Each names a node that must carry exactly these values and no others: a multi node (`name-server = ["1.1.1.1", "8.8.8.8"]`), or a tag node, whose values are nodes of their own (`rule = ["10", "20"]` removes every other rule, with what is under it). The order of the values means nothing. An empty list removes every value.
 - `mode` (String) How much of what is under `path` the resource owns. `declared`: the nodes it declares and nothing else. `subtree`: everything under `path`; what it does not declare, and does not ignore, is removed. Default `declared`.
 - `secrets` (Map of String, Sensitive) Paths are relative to `path` and written the way the CLI shows them. What `values` is, for values that must not be shown in the plan. They are still written to the state, and compared with the router: for what the router keeps as it was sent.
-- `secrets_wo` (Map of String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Paths are relative to `path` and written the way the CLI shows them. What `values` is, for values that must not be written anywhere, neither to the plan nor to the state. Needs Terraform or OpenTofu 1.11 or later. They are sent when the resource is created and whenever `secrets_wo_version` changes, and never compared as values are: that is for nodes whose value the router rewrites when it commits, such as `plaintext-password`. After they were sent the router is asked to hold them all the same: as they were sent, or as the hash it makes of them, which is checked for the password of a login user and for the key of an SNMPv3 user. What it holds then is kept as a digest, with which every later plan tells whether a write-only secret was changed on the router. What the router made of such a value, as the hash of a password, goes with it.
-- `secrets_wo_version` (String) Any string that changes when `secrets_wo` change. It is what makes Terraform send them again: the secrets themselves are nowhere to compare with. It is also the way out of a plan that fails because a write-only secret was changed on the router: change it, and the secrets are sent again.
+- `secrets_wo` (Map of String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Paths are relative to `path` and written the way the CLI shows them. What `values` is, for values that must not be written anywhere, neither to the plan nor to the state. Needs Terraform or OpenTofu 1.11 or later. They are sent when the resource is created, whenever `secrets_wo_version` changes, and whenever the router does not hold them: every plan compares the two, and what differs is sent at the apply. It fits nodes whose value the router rewrites when it commits, such as `plaintext-password`. After they were sent the router is asked to hold them all the same: as they were sent, or as the hash it makes of them, which is checked for the password of a login user and for the key of an SNMPv3 user. What it holds then is kept as a digest, with which every later plan tells whether a write-only secret was changed on the router. What the router made of such a value, as the hash of a password, goes with it.
+- `secrets_wo_version` (String) Any string; a new one sends all of `secrets_wo` again. It is not needed when `secrets_wo` change: the provider compares `secrets_wo` with the router at every plan, and sends what differs. A secret the router holds in a form the provider cannot check is the exception: its new value is sent only with a new `secrets_wo_version`.
 - `values` (Map of String) Paths are relative to `path` and written the way the CLI shows them. Each names a node that must carry exactly this one value: a leaf (`host-name = "vyos"`), or a multi node that must be left with this one value alone (`address = "192.0.2.1/24"` takes the node's other values away). The empty value is refused: a node that only has to exist is declared in `flags`.
 
 ### Read-Only
 
-- `foreign` (Set of String) Paths are relative to `path` and written the way the CLI shows them. What the router has under `path` that this resource does not declare and does not ignore. `subtree` mode removes it at the next apply. `declared` mode leaves it and reports nothing.
+- `foreign` (Set of String) Paths are relative to `path` and written the way the CLI shows them. What the router has under `path` that this resource does not declare and does not ignore. `subtree` mode removes it: the refresh writes it here, the plan shows it as a change, and the next apply removes it. `declared` mode leaves it and reports nothing. The names are paths, and one can be a secret of its own, as the community of an SNMP server: such a name is shown as `(sensitive value N)`, one number per name, in `foreign`, in warnings and in errors. The list of the nodes the provider takes for secrets is its own; a secret declared in `values`, `lists` or `declaration` is shown as what it is.
 - `id` (String) The path, or `root` for the whole configuration.
-- `secrets_wo_digests` (Map of String, Sensitive) Paths are relative to `path` and written the way the CLI shows them. For every node `secrets_wo` set, a digest of what the router came to hold under it, which is not the value: the value is in no state. Every plan checks the router against these digests, and fails when a write-only secret was changed on the router, naming the nodes. To have the secrets sent again, change `secrets_wo_version`. The digests are marked sensitive: a salted hash still lets a weak password be told apart by brute force. Sensitive hides them from the plan and the CLI output; the state still holds them — restrict who can read it.
-- `secrets_wo_keys` (Set of String) Paths are relative to `path` and written the way the CLI shows them. The nodes that `secrets_wo` set, by path. The values are kept nowhere, not in the state; the paths are, and are what the resource takes away when it is destroyed, or when the secrets are sent again without one of them.
+- `secrets_wo_digests` (Map of String, Sensitive) Paths are relative to `path` and written the way the CLI shows them. For every node `secrets_wo` set, a digest of what the router came to hold under it, which is not the value: the value is in no state. Every plan compares the router with these digests: what the router does not hold as it did is sent again, and what changed on the router is said in a warning, naming the nodes. In a plan that changes anything, the digests are shown as known after apply, for the apply decides them. The digests are marked sensitive: a salted hash still lets a weak password be told apart by brute force. Sensitive hides them from the plan and the CLI output; the state still holds them — restrict who can read it.
+- `secrets_wo_keys` (Set of String) Paths are relative to `path` and written the way the CLI shows them. The nodes that `secrets_wo` set, by path. The values are kept nowhere, not in the state; the paths are, and are what the resource takes away when it is destroyed, or at the next apply after `secrets_wo` no longer names one of them. The plan writes them as the configuration has them: a key added or taken out is a change of its own there.
 
 

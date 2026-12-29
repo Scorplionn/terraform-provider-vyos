@@ -124,9 +124,31 @@ func (c *collector) remove(nodes, ignore []string, reason string) {
 }
 
 func (c *collector) done() Plan {
+	c.plan.Deletes = outermost(c.plan.Deletes)
 	sort.Slice(c.plan.Deletes, func(i, j int) bool { return c.plan.Deletes[i].String() < c.plan.Deletes[j].String() })
 	sort.Slice(c.plan.Sets, func(i, j int) bool { return c.plan.Sets[i].String() < c.plan.Sets[j].String() })
 	return c.plan
+}
+
+// outermost leaves out the deletions of what goes with a node above it: a
+// secret's node, say, under a node nobody declares any more. The router has
+// nothing there to delete once the node above is gone.
+func outermost(deletes []Change) []Change {
+	paths := map[string]bool{}
+	for _, d := range deletes {
+		paths[catalog.JoinPath(d.Operation.Path)] = true
+	}
+	var out []Change
+	for _, d := range deletes {
+		covered := false
+		for i := 1; i < len(d.Operation.Path) && !covered; i++ {
+			covered = paths[catalog.JoinPath(d.Operation.Path[:i])]
+		}
+		if !covered {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // shelters reports whether an ignored path lies strictly under k.
@@ -205,7 +227,7 @@ func (m *managed) diff(f Facts, kindOf KindOf) (Plan, error) {
 
 	// Dropped write-only secrets go with the hash the router made of them.
 	for _, k := range sortedKeys(m.drop) {
-		if f.Has(k) {
+		if f.Has(k) && !m.makes(k) {
 			c.take(k, "no longer a write-only secret")
 		}
 	}
@@ -345,12 +367,12 @@ func retire(before, now *managed) *managed {
 	// A write-only secret goes with what the router made of it, sent now
 	// or not.
 	for k := range before.drop {
-		if !stillNeeded(k) && firstUnder(declared, k) == "" {
+		if !stillNeeded(k) && firstUnder(declared, k) == "" && !now.replaces(k, declared) {
 			r.drop[k] = true
 		}
 	}
 	for _, k := range before.wo {
-		if !stillNeeded(k) {
+		if !stillNeeded(k) && !now.replaces(k, declared) {
 			r.drop[k] = true
 		}
 	}
@@ -372,6 +394,7 @@ func together(gone, next Plan) Plan {
 		seen[id] = true
 		p.Deletes = append(p.Deletes, c)
 	}
+	p.Deletes = outermost(p.Deletes)
 	return p
 }
 
@@ -522,6 +545,44 @@ func Observe(s Spec, f Facts, kindOf KindOf) (Observed, error) {
 	return o, nil
 }
 
+// Unshown returns, relative to Path, what an update from before to now
+// removes that neither the change of the description nor foreign, the nodes
+// already recorded as undeclared, shows: configuration before never declared,
+// having ignored it or left it alone in Declared mode. Whole nodes are
+// compared by what is under them, as a removal is planned at the topmost
+// node: of a rule whose every line was declared, only the rule is removed.
+func Unshown(before, now Spec, foreign []string, f Facts, kindOf KindOf) ([]string, error) {
+	// Everything before did not declare, ignored or not, whatever its mode.
+	before.Mode, before.Ignore = Subtree, nil
+	never, err := Observe(before, f, kindOf)
+	if err != nil {
+		return nil, err
+	}
+	removed, err := Observe(now, f, kindOf)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	add := func(k string) {
+		if !underAny(k, foreign) && !underAny(k, out) {
+			out = append(out, k)
+		}
+	}
+	for _, k := range removed.Foreign {
+		if underAny(k, never.Foreign) {
+			add(k)
+			continue
+		}
+		// The node was declared in part: name the parts that were not.
+		for _, n := range never.Foreign {
+			if strings.HasPrefix(n, k+" ") {
+				add(n)
+			}
+		}
+	}
+	return out, nil
+}
+
 // ListIsTag reports whether the node at k is a tag node, whose values are
 // nodes. The catalog decides; without it a node whose children are all
 // nodes counts as a tag node, a childless one as a multi node.
@@ -601,6 +662,32 @@ func (m *managed) keepsObject(k string, declared []string) bool {
 		}
 	}
 	return false
+}
+
+// makes reports whether k is where the router puts what it makes of a
+// write-only secret declared now: the encrypted-password beside a
+// plaintext-password. Such a node is the secret's, whoever declared it before.
+func (m *managed) makes(k string) bool {
+	for _, p := range m.wo {
+		name := p[strings.LastIndex(p, " ")+1:]
+		if hash, known := vyossecret.Beside(name); known && strings.TrimSuffix(p, name)+hash == k {
+			return true
+		}
+	}
+	return false
+}
+
+// replaces reports whether what is declared now takes the place of the
+// write-only secret once set at k: the same password under the other of its
+// two names. Nothing of it is to be taken away then, or every commit would
+// take what the same commit sets.
+func (m *managed) replaces(k string, declared []string) bool {
+	if m.makes(k) {
+		return true
+	}
+	name := k[strings.LastIndex(k, " ")+1:]
+	hash, known := vyossecret.Beside(name)
+	return known && contains(declared, strings.TrimSuffix(k, name)+hash)
 }
 
 // secrets lists the write-only secret paths: those sent now and those

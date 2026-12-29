@@ -144,3 +144,17 @@ func Shows(path string, leaf func(string) (string, bool)) (shown string, ok bool
 	}
 	return leaf(node + " " + instead)
 }
+
+// Due tells whether a write-only secret is to be sent: it was never recorded,
+// the router holds something else than was recorded, or it holds something
+// else than the secret. digest is the one the state keeps of the path, empty
+// for none; verdict is what the router holds of the secret now. A value that
+// cannot be checked against the secret is due only when it changed on the
+// router: a new secrets_wo_version sends it again.
+func Due(verdict Verdict, digest string) bool {
+	if digest == "" || verdict.State == Gone || verdict.State == Differs {
+		return true
+	}
+	matches, known := DigestMatches(verdict.Shown, digest)
+	return !known || !matches
+}

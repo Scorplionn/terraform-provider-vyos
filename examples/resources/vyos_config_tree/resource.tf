@@ -96,8 +96,8 @@ resource "vyos_config_tree" "api" {
 # A password the router replaces with a hash when it commits. It is declared
 # write-only, and what the router made of it goes with the resource when it
 # is destroyed. The provider checks that the hash is this password's, and
-# keeps a digest of it: a plan fails if the password is changed on the
-# router, and changing secrets_wo_version sends it again.
+# keeps a digest of it: a password changed on the router is set back at the
+# next apply, and the plan warns of it.
 resource "vyos_config_tree" "login" {
   path = "system login"
 

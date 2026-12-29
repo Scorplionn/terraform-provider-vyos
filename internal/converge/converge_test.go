@@ -813,3 +813,112 @@ func TestUpdateTakesWhatIsNoLongerDeclared(t *testing.T) {
 		t.Errorf("the plan is %q, want the same nodes gone once", got)
 	}
 }
+
+// What an update removes and the plan does not show: configuration the old
+// description ignored or left alone, and nothing it declared.
+func TestUnshown(t *testing.T) {
+	const (
+		vpn      = `{"ipsec":{"interface":"eth0","log":{"level":"1"}},"bgp":{}}`
+		firewall = `{"rule":{"10":{"action":"accept","source":{"address":"192.0.2.1"}},"20":{"action":"drop"}}}`
+		login    = `{"user":{"x":{"authentication":{"encrypted-password":"$6$a"}}}}`
+	)
+	rules := map[string]string{"rule 10 action": "accept", "rule 10 source address": "192.0.2.1", "rule 20 action": "drop"}
+	left := map[string]string{"rule 20 action": "drop"}
+	tests := []struct {
+		name        string
+		path        string
+		config      string
+		before, now Spec
+		foreign     []string
+		want        []string
+	}{
+		{name: "a line taken out of ignore_keys", path: "vpn", config: vpn, foreign: want("bgp"),
+			before: Spec{Mode: Subtree, Ignore: [][]string{{"ipsec"}}}, now: Spec{Mode: Subtree}, want: want("ipsec")},
+		{name: "ignore_keys narrowed to a node deeper down", path: "vpn", config: vpn, foreign: want("bgp"),
+			before: Spec{Mode: Subtree, Ignore: [][]string{{"ipsec"}}}, now: Spec{Mode: Subtree, Ignore: [][]string{{"ipsec", "log"}}},
+			want: want("ipsec interface")},
+		{name: "the mode changed, and a flag given up: what is under the flag was never declared", path: "vpn", config: vpn,
+			before: Spec{Flags: map[string]bool{"ipsec": true}}, now: Spec{Mode: Subtree},
+			want: want("bgp", "ipsec interface", "ipsec log")},
+		{name: "a rule given up with every line of it", path: "firewall", config: firewall,
+			before: Spec{Mode: Subtree, Values: rules}, now: Spec{Mode: Subtree, Values: left}},
+		{name: "a value of a tag node's list given up", path: "firewall", config: firewall,
+			before: Spec{Mode: Subtree, Lists: map[string][]string{"rule": {"10", "20"}}, Values: rules},
+			now:    Spec{Mode: Subtree, Lists: map[string][]string{"rule": {"20"}}, Values: left}},
+		{name: "a nested write-only secret given up", path: "system login", config: login,
+			before: Spec{Mode: Subtree, WriteOnly: []string{"user x authentication plaintext-password"}}, now: Spec{Mode: Subtree}},
+		{name: "nothing changed", path: "vpn", config: vpn, foreign: want("bgp", "ipsec"), before: Spec{Mode: Subtree}, now: Spec{Mode: Subtree}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.before.Path, tt.now.Path = strings.Split(tt.path, " "), strings.Split(tt.path, " ")
+			got, err := Unshown(tt.before, tt.now, tt.foreign, factsOf(t, tt.path, tt.config, nil), nil)
+			if err != nil {
+				t.Fatalf("Unshown() error: %v", err)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("Unshown() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// A password given under the other of its two names, plaintext-password or
+// encrypted-password: what the router holds is the new secret's, and taking
+// it away as the old one's would take it with every commit, without end.
+func TestUpdateKeepsAPasswordGivenUnderItsOtherName(t *testing.T) {
+	const (
+		plain = "user x authentication plaintext-password"
+		hash  = "user x authentication encrypted-password"
+	)
+	keys := map[string]string{"user x authentication public-keys me key": "AAAA"}
+	alone := `{"user":{"x":{"authentication":{"encrypted-password":"$6$a"}}}}`
+	beside := `{"user":{"x":{"authentication":{"encrypted-password":"$6$a","public-keys":{"me":{"key":"AAAA"}}}}}}`
+	path := []string{"system", "login"}
+	for _, mode := range []Mode{Subtree, Declared} {
+		for _, way := range [][2]string{{plain, hash}, {hash, plain}} {
+			for config, values := range map[string]map[string]string{alone: nil, beside: keys} {
+				before := Spec{Path: path, Mode: mode, Values: values, WriteOnly: []string{way[0]}}
+				now := Spec{Path: path, Mode: mode, Values: values, WriteOnly: []string{way[1]}, Drop: map[string]bool{way[0]: true}}
+				plan, err := Update(before, now, factsOf(t, "system login", config, nil), nil)
+				if err != nil {
+					t.Fatalf("Update() error: %v", err)
+				}
+				if !plan.Empty() {
+					t.Errorf("%s, from %q to %q over %s: %v, want nothing taken away", mode, way[0], way[1], config, commands(plan))
+				}
+			}
+		}
+		// Given up with nothing in its place, it goes as before.
+		before := Spec{Path: path, Mode: mode, Values: keys, WriteOnly: []string{plain}}
+		now := Spec{Path: path, Mode: mode, Values: keys, Drop: map[string]bool{plain: true}}
+		plan, err := Update(before, now, factsOf(t, "system login", beside, nil), nil)
+		if err != nil {
+			t.Fatalf("Update() error: %v", err)
+		}
+		if got := commands(plan); !slices.Equal(got, []string{"delete system login " + hash}) {
+			t.Errorf("%s: the password given up: %v, want its hash gone", mode, got)
+		}
+	}
+}
+
+// A write-only secret given up together with the node it is under: one
+// command takes both.
+func TestUpdateDeletesNothingUnderADeletedNode(t *testing.T) {
+	const secret = "id a key"
+	path := []string{"service", "https", "api", "keys"}
+	facts := factsOf(t, "service https api keys", `{"id":{"a":{"key":"SECRET"},"b":{"key":"OTHER"}}}`, nil)
+	before := Spec{Path: path, Lists: map[string][]string{"id": {"a"}}, WriteOnly: []string{secret}}
+	for mode, want := range map[Mode][]string{
+		Subtree:  {"delete service https api keys id"},
+		Declared: {"delete service https api keys id a"},
+	} {
+		plan, err := Update(before, Spec{Path: path, Mode: mode, Drop: map[string]bool{secret: true}}, facts, nil)
+		if err != nil {
+			t.Fatalf("Update() error: %v", err)
+		}
+		if got := commands(plan); !slices.Equal(got, want) {
+			t.Errorf("%s: Update() = %q, want %q", mode, got, want)
+		}
+	}
+}

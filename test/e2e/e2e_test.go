@@ -9,6 +9,7 @@
 package e2e
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -27,6 +29,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -110,8 +113,11 @@ resource "vyos_config_tree" "system" {
   # The router replaces the password with a hash when it commits, as a VyOS
   # router does. No state holds the password: what the router came to hold
   # of it is digested, and every plan checks the router against that.
+  # Where the value comes from, as from Vault through an ephemeral resource,
+  # the provider asks for it on every plan: what differs is sent, without a
+  # new version. The extra entry is what the later steps add and change.
   secrets_wo = {
-    "login user admin authentication plaintext-password" = "nowhere-at-all"
+    "login user admin authentication plaintext-password" = "nowhere-at-all"%s
   }
 
   secrets_wo_version = %q
@@ -179,6 +185,16 @@ resource "vyos_config_tree" "eth0" {
     "description" = "uplink"
     "mtu"         = "9000"
   }
+}
+
+# The guard: a subtree resource that declares nothing — it keeps the section
+# clean. What appears under the path is named in the plan and removed at the
+# apply; what other resources own is spared by ignore_keys.
+resource "vyos_config_tree" "guard" {
+  path = "vpn"
+  mode = "subtree"
+
+  ignore_keys = ["ipsec"]
 }
 `
 
@@ -271,6 +287,11 @@ func leftAfterDestroy() map[string]any {
 		"service": map[string]any{
 			"https": map[string]any{"api": map[string]any{"keys": map[string]any{"id": map[string]any{"provider": map[string]any{"key": "key"}}}}},
 		},
+		// The guard's ignore_keys content is nobody's to remove: it stays
+		// through the guard's destroy as well.
+		"vpn": map[string]any{
+			"ipsec": map[string]any{},
+		},
 	}
 }
 
@@ -349,6 +370,16 @@ func requireDeclared(t *testing.T, what string) {
 	gotJSON, _ := json.MarshalIndent(tree, "", "  ")
 	t.Errorf("%s: the router has\n%s", what, gotJSON)
 	t.Logf("%s: the router was told\n  %s", what, strings.Join(fr.Commands(), "\n  "))
+}
+
+// routerTree is the router's configuration, as the test reads it.
+func routerTree(t *testing.T) map[string]any {
+	t.Helper()
+	var tree map[string]any
+	if err := json.Unmarshal(fr.Config(), &tree); err != nil {
+		t.Fatalf("the router's configuration is not JSON: %v", err)
+	}
+	return tree
 }
 
 // at returns the value at path and whether it exists.
@@ -461,7 +492,13 @@ func TestEndToEnd(t *testing.T) {
 	url := srv.URL
 
 	cfg := func(passwordVersion string) string {
-		return fmt.Sprintf(cfgFormat, url, caFile, passwordVersion)
+		return fmt.Sprintf(cfgFormat, url, caFile, "", passwordVersion)
+	}
+	// The extra write-only secret the later steps add, change, and see set
+	// back, all without a new secrets_wo_version: the value comes from a
+	// source of its own, as from Vault through an ephemeral resource.
+	withSecret := func(passwordVersion, value string) string {
+		return fmt.Sprintf(cfgFormat, url, caFile, fmt.Sprintf(",\n    %q = %q", "proxy port", value), passwordVersion)
 	}
 
 	resource.Test(t, resource.TestCase{
@@ -522,7 +559,8 @@ func TestEndToEnd(t *testing.T) {
 					return nil
 				},
 			},
-			// A write-only secret changed on the router: the plan fails.
+			// A write-only secret changed on the router: the plan does not
+			// fail, and the apply sets it back from secrets_wo.
 			{
 				PreConfig: func() {
 					if err := fr.Change([]vyosapi.Operation{
@@ -532,9 +570,14 @@ func TestEndToEnd(t *testing.T) {
 						t.Fatalf("the hand change: %v", err)
 					}
 				},
-				Config:      cfg("1"),
-				PlanOnly:    true,
-				ExpectError: regexp.MustCompile("A write-only secret was changed on the router"),
+				Config: cfg("1"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: func(*terraform.State) error {
+					requireDeclared(t, "after the password was set back")
+					return nil
+				},
 			},
 			// A new version resends the password; the plan is empty after.
 			{
@@ -565,7 +608,7 @@ func TestEndToEnd(t *testing.T) {
 					}); err != nil {
 						t.Fatalf("removing the service: %v", err)
 					}
-					if _, there := at(fr.Config(), "service", "https", "port"); there {
+					if _, there := at(routerTree(t), "service", "https", "port"); there {
 						t.Fatalf("the port is still there: %v", fr.Config())
 					}
 					fr.DropNext(1)
@@ -589,6 +632,103 @@ func TestEndToEnd(t *testing.T) {
 					return nil
 				},
 			},
+			// The guard's section gains two nodes nobody declared: one is
+			// ignored, the other is foreign. The plan names the foreign one
+			// and is a change of its own; the apply removes it and leaves
+			// the ignored one.
+			{
+				PreConfig: func() {
+					before = len(fr.Commands())
+					if err := fr.Change([]vyosapi.Operation{
+						{Op: "set", Path: []string{"vpn", "ipsec"}},
+						{Op: "set", Path: []string{"vpn", "bgp"}},
+					}); err != nil {
+						t.Fatalf("the guard's section: %v", err)
+					}
+				},
+				Config: cfg("2"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{foreignPlanned("bgp")},
+				},
+				Check: func(*terraform.State) error {
+					tree := routerTree(t)
+					if _, there := at(tree, "vpn", "bgp"); there {
+						t.Errorf("the foreign node is still on the router")
+					}
+					if _, there := at(tree, "vpn", "ipsec"); !there {
+						t.Errorf("the ignored node is gone: the router has %s, and was told %v", fr.Config(), fr.Commands()[before:])
+					}
+					requireDeclared(t, "after the guard's apply")
+					return nil
+				},
+			},
+			// With the section clean again, the plan has nothing to do.
+			{
+				Config:             cfg("2"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+			// A key added to secrets_wo is sent without a new
+			// secrets_wo_version, and the plan is the configuration again.
+			{
+				Config: withSecret("2", "vault-port"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: func(*terraform.State) error {
+					if v, there := at(routerTree(t), "system", "proxy", "port"); !there || v != "vault-port" {
+						t.Errorf("the router has %v under system proxy port, want the value from secrets_wo", v)
+					}
+					return nil
+				},
+			},
+			{
+				Config:             withSecret("2", "vault-port"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+			// A value that changed where it comes from is sent the same way.
+			{
+				Config: withSecret("2", "another-vault"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: func(*terraform.State) error {
+					if v, there := at(routerTree(t), "system", "proxy", "port"); !there || v != "another-vault" {
+						t.Errorf("the router has %v under system proxy port, want the value from secrets_wo", v)
+					}
+					return nil
+				},
+			},
+			{
+				Config:             withSecret("2", "another-vault"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+			// A secret changed on the router does not fail the plan: the
+			// apply sets it back, and the plan is the configuration again.
+			{
+				PreConfig: func() {
+					if err := fr.Change([]vyosapi.Operation{{Op: "set", Path: []string{"system", "proxy", "port"}, Value: "set-by-hand"}}); err != nil {
+						t.Fatalf("the hand change: %v", err)
+					}
+				},
+				Config: withSecret("2", "another-vault"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: func(*terraform.State) error {
+					if v, there := at(routerTree(t), "system", "proxy", "port"); !there || v != "another-vault" {
+						t.Errorf("the router has %v under system proxy port, want it set back from secrets_wo", v)
+					}
+					return nil
+				},
+			},
+			{
+				Config:             withSecret("2", "another-vault"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
 		},
 	})
 
@@ -606,4 +746,162 @@ func checkDestroy(t *testing.T) func(*terraform.State) error {
 		requireConfig(t, leftAfterDestroy(), "after destroy")
 		return nil
 	}
+}
+
+// noLeakInPlan fails when the plan holds the value where the planned values
+// and the changes are; the configuration of a resource is the user's own
+// file, and is not checked.
+type noLeakInPlan struct{ value string }
+
+func (c noLeakInPlan) CheckPlan(ctx context.Context, req plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	parts := []any{req.Plan.PlannedValues, req.Plan.OutputChanges}
+	for _, rc := range req.Plan.ResourceChanges {
+		parts = append(parts, rc.Change)
+	}
+	for _, part := range parts {
+		raw, err := json.Marshal(part)
+		if err != nil {
+			resp.Error = err
+			return
+		}
+		if strings.Contains(string(raw), c.value) {
+			resp.Error = fmt.Errorf("the plan holds %q", c.value)
+			return
+		}
+	}
+}
+
+// TestE2EImportsSecrets imports a resource over the API key the fake
+// authenticates with: the value is in no plan and in no state, a secrets_wo
+// naming the same value needs no version, and the plan after the apply is
+// empty.
+func TestE2EImportsSecrets(t *testing.T) {
+	t.Setenv("TF_ACC", "1")
+	t.Setenv("TF_ACC_TERRAFORM_PATH", openTofu(t))
+	t.Setenv("TF_ACC_PROVIDER_HOST", "registry.opentofu.org")
+	t.Setenv("TF_ACC_PROVIDER_NAMESPACE", "Scorplionn")
+	const leakKey = "leak-me-not"
+	fr, _ = fakerouter.New(fakerouter.Options{Config: json.RawMessage(startConfig), Key: leakKey, SeedAuthKey: true})
+	srv := httptest.NewTLSServer(fr.Handler())
+	t.Cleanup(srv.Close)
+
+	cfg := fmt.Sprintf(`
+terraform {
+  required_providers {
+    vyos = {
+      source = "registry.opentofu.org/Scorplionn/vyos"
+    }
+  }
+}
+
+provider "vyos" {
+  url          = %q
+  key          = %q
+  ca_cert_file = %q
+}
+
+resource "vyos_config_tree" "keys" {
+  path = "service https api keys"
+
+  lists = {
+    "id" = ["provider"]
+  }
+
+  secrets_wo = {
+    "id provider key" = %q
+  }
+}`, srv.URL, leakKey, caFileOf(t, srv), leakKey)
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		Steps: []resource.TestStep{
+			{
+				Config:             cfg,
+				ResourceName:       "vyos_config_tree.keys",
+				ImportStateId:      "service https api keys",
+				ImportState:        true,
+				ImportStateVerify:  false,
+				ImportStatePersist: true,
+				Check: func(s *terraform.State) error {
+					raw, err := json.Marshal(s)
+					if err != nil {
+						return err
+					}
+					if strings.Contains(string(raw), leakKey) {
+						return fmt.Errorf("the state holds %q:\n%s", leakKey, raw)
+					}
+					return nil
+				},
+			},
+			{
+				Config:             cfg,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+			{
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{noLeakInPlan{value: leakKey}},
+				},
+				Check: func(s *terraform.State) error {
+					raw, err := json.Marshal(s)
+					if err != nil {
+						return err
+					}
+					if strings.Contains(string(raw), leakKey) {
+						return fmt.Errorf("the state holds %q:\n%s", leakKey, raw)
+					}
+					return nil
+				},
+			},
+			{
+				Config:             cfg,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+				Check: func(*terraform.State) error {
+					if sent := fr.Commands(); len(sent) != 0 {
+						return fmt.Errorf("the router was told %v, want nothing: the value is the one it holds", sent)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// foreignPlanned checks that the plan removes a subtree resource's foreign
+// node: the resource's prior state holds the node's name, the planned
+// foreign is empty, and the change is an update.
+func foreignPlanned(name string) plancheck.PlanCheck {
+	return foreignPlannedCheck{name}
+}
+
+type foreignPlannedCheck struct{ name string }
+
+func (c foreignPlannedCheck) CheckPlan(ctx context.Context, req plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	for _, rc := range req.Plan.ResourceChanges {
+		if rc.Address != "vyos_config_tree.guard" {
+			continue
+		}
+		before, _ := rc.Change.Before.(map[string]any)
+		foreign, _ := before["foreign"].([]any)
+		found := false
+		for _, v := range foreign {
+			if s, isText := v.(string); isText && s == c.name {
+				found = true
+			}
+		}
+		switch {
+		case !found:
+			resp.Error = fmt.Errorf("the plan's foreign does not name %q: %v", c.name, foreign)
+		case !slices.Contains(rc.Change.Actions, "update"):
+			resp.Error = fmt.Errorf("the plan's actions are %v, want an update", rc.Change.Actions)
+		}
+		after, _ := rc.Change.After.(map[string]any)
+		if planned, _ := after["foreign"].([]any); len(planned) != 0 {
+			resp.Error = fmt.Errorf("the plan keeps %v as foreign, want it removed", planned)
+		}
+		return
+	}
+	resp.Error = fmt.Errorf("vyos_config_tree.guard is not in the plan")
 }

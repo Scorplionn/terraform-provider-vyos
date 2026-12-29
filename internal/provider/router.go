@@ -491,9 +491,11 @@ func shownConfigureError(err error, ops []vyosapi.Operation, hidden map[string]b
 			continue
 		}
 		said, shown := strings.Fields(p), strings.Fields(masked[i])
+		// What stands for the name is several words, "(sensitive value 1)".
+		words := len(shown) - len(said) + 1
 		for j := range said {
 			if said[j] != shown[j] {
-				names = append(names, [2]string{said[j], shown[j]})
+				names = append(names, [2]string{said[j], strings.Join(shown[j:j+words], " ")})
 				break
 			}
 		}

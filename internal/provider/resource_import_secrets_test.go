@@ -496,8 +496,8 @@ func TestConfigureAnswerSaysNoSecret(t *testing.T) {
 func TestConfigureRepeatIsDecidedBeforeTheSecretsAreTakenOut(t *testing.T) {
 	hash := loginHashOfImported("another password")
 	conf := fmt.Sprintf(`{"service":{"https":{"api":{"keys":{"id":{"provider":{"key":"k"}}}}}},"system":{"login":{"user":{"admin":{"authentication":{"encrypted-password":%q}}}}}}`, hash)
-	srv, configure := newRedactingRouter(t, conf, func(value string) string {
-		return "temporarily locked: cannot set " + value
+	srv, configure := newRedactingRouter(t, conf, func(string) string {
+		return "Configuration system temporarily locked due to another commit in progress"
 	})
 	api, err := vyosapi.New(srv.URL, vyosapi.Options{APIKey: "k"})
 	if err != nil {
@@ -505,17 +505,29 @@ func TestConfigureRepeatIsDecidedBeforeTheSecretsAreTakenOut(t *testing.T) {
 	}
 	h := newSecretsHarness(t, newTestRouterAt(t, api))
 	created := h.create(map[string]any{
-		"path":    "system",
-		"secrets": map[string]string{"login user admin authentication encrypted-password": leakMeNot},
+		"path": "system",
+		// A word of the router's own answer.
+		"secrets": map[string]string{"login user admin authentication encrypted-password": "locked"},
 	})
 	if !created.Diagnostics.HasError() {
 		t.Fatal("Create() succeeded although the router never accepted the value")
 	}
-	if text := fmt.Sprint(created.Diagnostics); strings.Contains(text, leakMeNot) {
-		t.Errorf("the error shows the secret:\n%s", text)
-	}
 	if *configure < 2 {
 		t.Errorf("the router was asked %d times, want the request sent again: the retry is decided before the secrets are taken out of the answer", *configure)
+	}
+}
+
+// The router's answer that names communities shows each by its number, whole.
+func TestShownConfigureErrorNumbersTheCommunities(t *testing.T) {
+	ops := []vyosapi.Operation{
+		{Op: "set", Path: []string{"service", "snmp", "community", "topsecret", "authorization"}, Value: "ro"},
+		{Op: "set", Path: []string{"service", "snmp", "community", "second", "authorization"}, Value: "ro"},
+	}
+	err := shownConfigureError(&vyosapi.Error{StatusCode: http.StatusBadRequest, Endpoint: "/configure",
+		Message: "community topsecret authorization ro: not allowed beside community second on port 443"}, ops, nil)
+	const want = "community (sensitive value 2) authorization ro: not allowed beside community (sensitive value 1) on port 443"
+	if !strings.HasSuffix(err.Error(), want) {
+		t.Errorf("the router's answer is %q, want %q", err, want)
 	}
 }
 

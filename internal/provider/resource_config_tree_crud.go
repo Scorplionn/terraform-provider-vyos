@@ -1133,7 +1133,7 @@ func writeFailed(err error) (summary, detail string) {
 		}
 		return "The router does not match the declaration after writing",
 			not.Error() + "\n\nThe router accepted the commands and still shows a difference. A value that VyOS rewrites or drops " +
-				"when it commits can never be found as it was declared; such a value belongs in secrets_wo, which is not compared. " +
+				"when it commits can never be found as it was declared; such a value belongs in secrets_wo, which the provider compares with the router at every plan and sets anew where they differ. " +
 				"Anything else the router refuses is said in its own words above."
 	}
 	var unheld *SecretNotHeldError

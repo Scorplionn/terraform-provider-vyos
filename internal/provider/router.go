@@ -169,26 +169,35 @@ func (e *NotConvergedError) Error() string {
 
 // shownPlan is what a still-differing plan may say to people: the values of
 // secrets are not in it, and the names that are secrets themselves are
-// numbered.
+// numbered, alike wherever they are named.
 func shownPlan(p converge.Plan, hidden map[string]bool) []string {
-	out := make([]string, 0, len(p.Deletes)+len(p.Sets)+len(p.Notes))
-	shown := func(c converge.Change) string {
-		line := vyossecret.HideNames("", []string{catalog.JoinPath(c.Operation.Path)})[0]
-		text := strings.Join(append([]string{c.Operation.Op}, strings.Fields(line)...), " ")
-		if c.Operation.Value != "" {
-			if hidden[catalog.JoinPath(c.Operation.Path)] || vyossecret.IsSecret(catalog.JoinPath(c.Operation.Path)) {
-				text += " (sensitive value)"
-			} else {
-				text += " " + c.Operation.Value
-			}
-		}
-		return fmt.Sprintf("%s (%s)", text, c.Reason)
+	type line struct {
+		op     vyosapi.Operation
+		reason string
 	}
+	lines := make([]line, 0, len(p.Deletes)+len(p.Sets))
 	for _, c := range p.Deletes {
-		out = append(out, shown(c))
+		lines = append(lines, line{c.Operation, c.Reason})
 	}
 	for _, c := range p.Sets {
-		out = append(out, shown(c))
+		lines = append(lines, line{c.Operation, c.Reason})
+	}
+	paths := make([]string, len(lines))
+	for i, l := range lines {
+		paths[i] = catalog.JoinPath(l.op.Path)
+	}
+	masked := vyossecret.HideNames("", paths)
+	out := make([]string, 0, len(lines)+len(p.Notes))
+	for i, l := range lines {
+		text := strings.Join(append([]string{l.op.Op}, strings.Fields(masked[i])...), " ")
+		if l.op.Value != "" {
+			if hidden[paths[i]] || vyossecret.IsSecret(paths[i]) {
+				text += " (sensitive value)"
+			} else {
+				text += " " + l.op.Value
+			}
+		}
+		out = append(out, fmt.Sprintf("%s (%s)", text, l.reason))
 	}
 	return append(out, p.Notes...)
 }
@@ -258,11 +267,13 @@ func (r *router) run(ctx context.Context, path []string, planOf func(converge.Fa
 		data, err := r.api.Configure(ctx, ops)
 		switch {
 		case err != nil:
+			// Whether the request may be sent again is decided by the
+			// router's own words, before the secrets are taken out of them.
 			if !retryable(err) {
-				return facts, none, err
+				return facts, none, shownConfigureError(err, ops, hidden)
 			}
 			tflog.Warn(ctx, "the configure request did not go through; waiting, then reading the router before trying again",
-				map[string]any{"error": err.Error()})
+				map[string]any{"error": shownConfigureError(err, ops, hidden).Error()})
 			// Reading now would hit the same refusal or a commit still
 			// running: the settle wait after a service https change,
 			// otherwise a pause that grows with the attempts.
@@ -428,12 +439,18 @@ func (r *router) keyTaken(facts converge.Facts, ops []vyosapi.Operation) (taken 
 // whose node holds one wherever it is, is shown as (sensitive value), and a
 // name that is a secret itself is numbered.
 func explain(ops []vyosapi.Operation, hidden map[string]bool) []string {
+	paths := make([]string, len(ops))
+	for i, op := range ops {
+		paths[i] = catalog.JoinPath(op.Path)
+	}
+	// One call for the whole list: a community has the same number wherever
+	// it is named.
+	masked := vyossecret.HideNames("", paths)
 	out := make([]string, len(ops))
 	for i, op := range ops {
-		shown := vyossecret.HideNames("", []string{catalog.JoinPath(op.Path)})[0]
-		parts := append([]string{op.Op}, strings.Fields(shown)...)
+		parts := append([]string{op.Op}, strings.Fields(masked[i])...)
 		if op.Value != "" {
-			if hidden[catalog.JoinPath(op.Path)] || vyossecret.IsSecret(catalog.JoinPath(op.Path)) {
+			if hidden[paths[i]] || vyossecret.IsSecret(paths[i]) {
 				parts = append(parts, "(sensitive value)")
 			} else {
 				parts = append(parts, op.Value)
@@ -442,6 +459,50 @@ func explain(ops []vyosapi.Operation, hidden map[string]bool) []string {
 		out[i] = strings.Join(parts, " ")
 	}
 	return out
+}
+
+// shownConfigureError takes the secrets out of the router's own words: the
+// values of the secrets among the operations, longest first, and the names
+// of the nodes that are secrets themselves, numbered. The ordinary values
+// the router quotes stay, for they tell why it refused.
+func shownConfigureError(err error, ops []vyosapi.Operation, hidden map[string]bool) error {
+	var apiErr *vyosapi.Error
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+	paths := make([]string, len(ops))
+	for i, op := range ops {
+		paths[i] = catalog.JoinPath(op.Path)
+	}
+	var values []string
+	for i, op := range ops {
+		if op.Value != "" && (hidden[paths[i]] || vyossecret.IsSecret(paths[i])) {
+			values = append(values, op.Value)
+		}
+	}
+	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
+	for _, v := range values {
+		apiErr.Message = strings.ReplaceAll(apiErr.Message, v, "(sensitive value)")
+	}
+	masked := vyossecret.HideNames("", paths)
+	var names [][2]string
+	for i, p := range paths {
+		if masked[i] == p {
+			continue
+		}
+		said, shown := strings.Fields(p), strings.Fields(masked[i])
+		for j := range said {
+			if said[j] != shown[j] {
+				names = append(names, [2]string{said[j], shown[j]})
+				break
+			}
+		}
+	}
+	sort.Slice(names, func(i, j int) bool { return len(names[i][0]) > len(names[j][0]) })
+	for _, pair := range names {
+		apiErr.Message = strings.ReplaceAll(apiErr.Message, pair[0], pair[1])
+	}
+	return err
 }
 
 // touchesHTTPS reports whether any command changes service https, which restarts the API.

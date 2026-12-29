@@ -6,7 +6,6 @@ package provider
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -382,38 +382,163 @@ func TestNotConvergedSaysNoSecret(t *testing.T) {
 }
 
 // newRedactingRouter is a router whose configure is refused, with the value
-// it was sent repeated in its own words.
-func newRedactingRouter(t *testing.T) *httptest.Server {
+// it was sent repeated in its own words; the reads answer with the
+// configuration the resource declares. The count of the configure requests
+// says whether the request was sent again.
+func newRedactingRouter(t *testing.T, conf string, answer func(value string) string) (*httptest.Server, *int) {
 	t.Helper()
+	configure := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/configure" {
+			configure++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, `{"success":false,"error":%q}`, answer(leakMeNot))
+			return
+		}
+		// A retrieve: the subtree of the path the form carries.
+		var asked struct {
+			Path []string `json:"path"`
+		}
+		_ = json.Unmarshal([]byte(req.FormValue("data")), &asked)
+		var node any = json.RawMessage(conf)
+		for _, p := range asked.Path {
+			var m map[string]json.RawMessage
+			if json.Unmarshal(node.(json.RawMessage), &m) != nil {
+				break
+			}
+			next, ok := m[p]
+			if !ok {
+				node = json.RawMessage(`{}`)
+				break
+			}
+			node = next
+		}
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = fmt.Fprint(w, `{"success":false,"error":"cannot set leak-me-not on a Tuesday"}`)
+		_, _ = fmt.Fprintf(w, `{"success":true,"data":%s}`, node)
 	}))
 	t.Cleanup(srv.Close)
-	return srv
+	return srv, &configure
 }
 
-// A router's answer that repeats a value it was sent shows it as a sensitive
-// one: the client takes the values of the operations it sent out of the text.
-func TestConfigureRedactsTheSentValues(t *testing.T) {
-	srv := newRedactingRouter(t)
+// newTestRouterAt is the provider's router over a client of its own, with
+// the millisecond waits the tests use.
+func newTestRouterAt(t *testing.T, api *vyosapi.Client) *router {
+	t.Helper()
+	r := newRouter(api, 5*time.Second)
+	r.settleEvery, r.settleSteady = 20*time.Millisecond, 2
+	set, err := catalog.Embedded()
+	if err != nil {
+		t.Fatalf("catalog.Embedded() error: %v", err)
+	}
+	if diags := r.useCatalog(context.Background(), set, vyosapi.Info{Version: "1.5.1"}); diags.HasError() {
+		t.Fatalf("useCatalog(): %v", diags)
+	}
+	return r
+}
+
+// newSecretsHarness wires the resource to the given router, for the tests
+// that talk to a router of their own.
+func newSecretsHarness(t *testing.T, r *router) *harness {
+	t.Helper()
+	h := &harness{t: t, ctx: context.Background(), rt: r}
+	h.res = &configTreeResource{}
+	var rs resource.SchemaResponse
+	h.res.Schema(h.ctx, resource.SchemaRequest{}, &rs)
+	if rs.Diagnostics.HasError() {
+		t.Fatalf("resource schema: %v", rs.Diagnostics)
+	}
+	h.sch = rs.Schema
+	var rc resource.ConfigureResponse
+	h.res.Configure(h.ctx, resource.ConfigureRequest{ProviderData: r}, &rc)
+	if rc.Diagnostics.HasError() {
+		t.Fatalf("resource not configured: %v", rc.Diagnostics)
+	}
+	return h
+}
+
+// A provider over a router that quotes a value it was sent answers without
+// the secret, and with the ordinary values kept: they tell why the router
+// refused.
+func TestConfigureAnswerSaysNoSecret(t *testing.T) {
+	hash := loginHashOfImported("another password")
+	conf := fmt.Sprintf(`{"service":{"https":{"api":{"keys":{"id":{"provider":{"key":"k"}}}}}},"system":{"login":{"user":{"admin":{"authentication":{"encrypted-password":%q}}}}}}`, hash)
+	srv, _ := newRedactingRouter(t, conf, func(value string) string {
+		return "rule 443 needs a protocol; cannot set " + value + " beside port 443"
+	})
 	api, err := vyosapi.New(srv.URL, vyosapi.Options{APIKey: "k"})
 	if err != nil {
 		t.Fatalf("vyosapi.New() error: %v", err)
 	}
-	_, err = api.Configure(context.Background(), []vyosapi.Operation{
-		{Op: "set", Path: []string{"system", "host-name"}, Value: leakMeNot},
+	h := newSecretsHarness(t, newTestRouterAt(t, api))
+	created := h.create(map[string]any{
+		"path":    "system",
+		"secrets": map[string]string{"login user admin authentication encrypted-password": leakMeNot},
 	})
-	var apiErr *vyosapi.Error
-	if !errors.As(err, &apiErr) {
-		t.Fatalf("Configure() error = %v, want a vyos api error", err)
+	if !created.Diagnostics.HasError() {
+		t.Fatal("Create() succeeded although the router refused the value")
 	}
-	if strings.Contains(apiErr.Message, leakMeNot) {
-		t.Errorf("the router's answer shows the value sent: %s", apiErr.Message)
+	text := fmt.Sprint(created.Diagnostics)
+	if strings.Contains(text, leakMeNot) {
+		t.Errorf("the error shows the secret:\n%s", text)
 	}
-	if !strings.Contains(apiErr.Message, "(sensitive value)") {
-		t.Errorf("the router's answer does not say what was taken out: %s", apiErr.Message)
+	if !strings.Contains(text, "(sensitive value)") {
+		t.Errorf("the error does not say what was taken out:\n%s", text)
+	}
+	if !strings.Contains(text, "443") {
+		t.Errorf("the error lost the ordinary values the router quoted:\n%s", text)
+	}
+}
+
+// A router that answers "temporarily locked" is asked again, before the
+// secrets are taken out of its words: a short value must not turn the
+// phrase into something retryable() can no longer see.
+func TestConfigureRepeatIsDecidedBeforeTheSecretsAreTakenOut(t *testing.T) {
+	hash := loginHashOfImported("another password")
+	conf := fmt.Sprintf(`{"service":{"https":{"api":{"keys":{"id":{"provider":{"key":"k"}}}}}},"system":{"login":{"user":{"admin":{"authentication":{"encrypted-password":%q}}}}}}`, hash)
+	srv, configure := newRedactingRouter(t, conf, func(value string) string {
+		return "temporarily locked: cannot set " + value
+	})
+	api, err := vyosapi.New(srv.URL, vyosapi.Options{APIKey: "k"})
+	if err != nil {
+		t.Fatalf("vyosapi.New() error: %v", err)
+	}
+	h := newSecretsHarness(t, newTestRouterAt(t, api))
+	created := h.create(map[string]any{
+		"path":    "system",
+		"secrets": map[string]string{"login user admin authentication encrypted-password": leakMeNot},
+	})
+	if !created.Diagnostics.HasError() {
+		t.Fatal("Create() succeeded although the router never accepted the value")
+	}
+	if text := fmt.Sprint(created.Diagnostics); strings.Contains(text, leakMeNot) {
+		t.Errorf("the error shows the secret:\n%s", text)
+	}
+	if *configure < 2 {
+		t.Errorf("the router was asked %d times, want the request sent again: the retry is decided before the secrets are taken out of the answer", *configure)
+	}
+}
+
+// The names of two communities are numbered alike in the commands, one
+// number per name.
+func TestExplainNumbersTheCommunities(t *testing.T) {
+	ops := []vyosapi.Operation{
+		{Op: "delete", Path: []string{"service", "snmp", "community", "topsecret"}},
+		{Op: "delete", Path: []string{"service", "snmp", "community", "topsecret", "authorization"}},
+		{Op: "delete", Path: []string{"service", "snmp", "community", "second"}},
+	}
+	got := explain(ops, nil)
+	if want := []string{
+		"delete service snmp community (sensitive value 2)",
+		"delete service snmp community (sensitive value 2) authorization",
+		"delete service snmp community (sensitive value 1)",
+	}; !slices.Equal(got, want) {
+		t.Errorf("explain() = %v, want %v", got, want)
+	}
+	for _, line := range got {
+		if strings.Contains(line, "topsecret") || strings.Contains(line, "second") {
+			t.Errorf("explain() names a community: %q", line)
+		}
 	}
 }
 
